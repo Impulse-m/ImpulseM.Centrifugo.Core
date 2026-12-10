@@ -854,9 +854,9 @@ func (n *Node) handleControl(data []byte) error {
 		cmd := cmd.Disconnect
 		labelFilter := protoFilterFromControlpb(cmd.LabelFilter)
 		if cmd.User == "" && cmd.AllUsers {
-			return n.hub.disconnectAcrossUsers(Disconnect{Code: cmd.Code, Reason: cmd.Reason}, cmd.Client, cmd.Session, cmd.Whitelist, labelFilter)
+			return n.hub.disconnectAcrossUsers(Disconnect{Code: cmd.Code, Reason: cmd.Reason}, cmd.Client, cmd.Session, cmd.Whitelist, labelFilter, cmd.DeferClient)
 		}
-		return n.hub.disconnect(cmd.User, Disconnect{Code: cmd.Code, Reason: cmd.Reason}, cmd.Client, cmd.Session, cmd.Whitelist, labelFilter)
+		return n.hub.disconnect(cmd.User, Disconnect{Code: cmd.Code, Reason: cmd.Reason}, cmd.Client, cmd.Session, cmd.Whitelist, labelFilter, cmd.DeferClient)
 	} else if cmd.SurveyRequest != nil {
 		cmd := cmd.SurveyRequest
 		return n.handleSurveyRequest(uid, cmd)
@@ -1207,7 +1207,7 @@ func (n *Node) pubUnsubscribe(user string, ch string, unsubscribe Unsubscribe, c
 
 // pubDisconnect publishes disconnect control message to all nodes – so all
 // nodes could disconnect user from server.
-func (n *Node) pubDisconnect(user string, disconnect Disconnect, clientID string, sessionID string, whitelist []string, labelFilter *FilterNode, allUsers bool) error {
+func (n *Node) pubDisconnect(user string, disconnect Disconnect, clientID string, sessionID string, whitelist []string, labelFilter *FilterNode, allUsers bool, deferClient string) error {
 	protoDisconnect := &controlpb.Disconnect{
 		User:        user,
 		Whitelist:   whitelist,
@@ -1217,6 +1217,7 @@ func (n *Node) pubDisconnect(user string, disconnect Disconnect, clientID string
 		Session:     sessionID,
 		LabelFilter: controlpbFilterFromProto(labelFilter),
 		AllUsers:    allUsers,
+		DeferClient: deferClient,
 	}
 	cmd := &controlpb.Command{
 		Uid:        n.uid,
@@ -1476,15 +1477,15 @@ func (n *Node) Disconnect(userID string, opts ...DisconnectOption) error {
 		customDisconnect = *disconnectOpts.Disconnect
 	}
 	// Send disconnect control message to other nodes.
-	err := n.pubDisconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.allUsers)
+	err := n.pubDisconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.allUsers, disconnectOpts.deferClient)
 	if err != nil {
 		return err
 	}
 	// Disconnect on this node. Fleet-wide path when userID is empty and allUsers is set.
 	if userID == "" && disconnectOpts.allUsers {
-		return n.hub.disconnectAcrossUsers(customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter)
+		return n.hub.disconnectAcrossUsers(customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.deferClient)
 	}
-	return n.hub.disconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter)
+	return n.hub.disconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.deferClient)
 }
 
 // Refresh user connection.

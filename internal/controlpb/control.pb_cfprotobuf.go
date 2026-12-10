@@ -2084,6 +2084,9 @@ func (m *Disconnect) SizeCF() (n int) {
 	if m.AllUsers {
 		n += 1 + 1
 	}
+	if m.DeferClient != "" {
+		n += 2 + len(m.DeferClient) + cfprotobuf.SizeOfLen(len(m.DeferClient))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2117,6 +2120,15 @@ func (m *Disconnect) MarshalToSizedBufferCF(b []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(b[i:], m.unknownFields)
+	}
+	if m.DeferClient != "" {
+		i -= len(m.DeferClient)
+		copy(b[i:], m.DeferClient)
+		i = cfprotobuf.PutLen(b, i, len(m.DeferClient))
+		i--
+		b[i] = 0x3e
+		i--
+		b[i] = 0xc2
 	}
 	if m.AllUsers {
 		i--
@@ -2341,6 +2353,23 @@ func (m *Disconnect) unmarshalCF(b []byte, depth int) error {
 				}
 				m.AllUsers = v != 0
 				i = next
+				continue
+			}
+		case 1000: // DeferClient
+			if tag&7 == 2 {
+				from := i + 1
+				var to int
+				if i < len(b) && b[i] < 0x80 && int(b[i]) <= len(b)-from {
+					to = from + int(b[i])
+				} else if from, to = cfprotobuf.Length(b, i); from < 0 {
+					return cfprotobuf.Error(from)
+				}
+				s := b[from:to]
+				if !cfprotobuf.ShortASCII(s) && !cfprotobuf.ValidString(s) {
+					return cfprotobuf.ErrInvalidUTF8
+				}
+				m.DeferClient = string(s)
+				i = to
 				continue
 			}
 		}

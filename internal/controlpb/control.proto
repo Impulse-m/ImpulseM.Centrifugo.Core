@@ -107,6 +107,8 @@ message Disconnect {
     FilterNode label_filter = 8;
     // See Subscribe.all_users.
     bool all_users = 9;
+    // Client ID whose close waits until its RPCs in flight have replied. Empty means no deferral.
+    string defer_client = 1000;
 }
 
 message SurveyRequest {

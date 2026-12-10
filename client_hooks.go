@@ -19,8 +19,13 @@ func (c *Client) OnDisconnectIfConnected(h DisconnectHandler) bool {
 // BeginDisconnect starts closing the client with disconnect, as Disconnect does, and marks it closing before it returns,
 // so Closing reports true from then on although the close itself runs in its own goroutine. It reports false and starts
 // nothing when a close of the client has begun already: that close completes with its own disconnect, as a second
-// Disconnect would. A client which is still connecting is closed once its connect completes, as with Disconnect.
+// Disconnect would. It also reports false when a deferred close of the client is set by DeferDisconnect, because the
+// deferral decides the close then, and the disconnect given here is not used. A client which is still connecting is
+// closed once its connect completes, as with Disconnect.
 func (c *Client) BeginDisconnect(disconnect Disconnect) bool {
+	if !c.markCloseBegun() {
+		return false
+	}
 	if c.closing.Swap(true) {
 		return false
 	}
@@ -30,9 +35,9 @@ func (c *Client) BeginDisconnect(disconnect Disconnect) bool {
 	return true
 }
 
-// Closing reports whether a close of the client has begun: by BeginDisconnect, by the goroutine of Disconnect, or by the
-// transport. It stays true once the client is closed. A client which reports false has no close begun: it is new,
-// connecting or connected.
+// Closing reports whether a close of the client has begun: by BeginDisconnect, by the goroutine of Disconnect, by the
+// transport, or by a deferred close set with DeferDisconnect, which counts as begun. It stays true once the client is
+// closed. A client which reports false has no close begun: it is new, connecting or connected.
 func (c *Client) Closing() bool {
-	return c.closing.Load()
+	return c.closing.Load() || c.deferredClose()
 }

@@ -213,15 +213,15 @@ func (h *Hub) unsubscribeAcrossUsers(ch string, unsubscribe Unsubscribe, clientI
 }
 
 // disconnectAcrossUsers — see refreshAcrossUsers.
-func (h *Hub) disconnectAcrossUsers(disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode) error {
+func (h *Hub) disconnectAcrossUsers(disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode, deferClient string) error {
 	for _, shard := range h.connShards {
-		_ = shard.disconnectAcrossUsers(disconnect, clientID, sessionID, whitelist, labelFilter)
+		_ = shard.disconnectAcrossUsers(disconnect, clientID, sessionID, whitelist, labelFilter, deferClient)
 	}
 	return nil
 }
 
-func (h *Hub) disconnect(userID string, disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode) error {
-	return h.connShards[index(userID, numHubShards)].disconnect(userID, disconnect, clientID, sessionID, whitelist, labelFilter)
+func (h *Hub) disconnect(userID string, disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode, deferClient string) error {
+	return h.connShards[index(userID, numHubShards)].disconnect(userID, disconnect, clientID, sessionID, whitelist, labelFilter, deferClient)
 }
 
 func (h *Hub) addSub(ch string, sub subInfo) (int64, bool, error) {
@@ -593,7 +593,7 @@ func (h *connShard) unsubscribeAcrossUsers(ch string, unsubscribe Unsubscribe, c
 	return nil
 }
 
-func (h *connShard) disconnectAcrossUsers(disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode) error {
+func (h *connShard) disconnectAcrossUsers(disconnect Disconnect, clientID, sessionID string, whitelist []string, labelFilter *FilterNode, deferClient string) error {
 	clients := h.allClientsSnapshot()
 	for _, c := range clients {
 		if stringInSlice(c.ID(), whitelist) {
@@ -608,7 +608,7 @@ func (h *connShard) disconnectAcrossUsers(disconnect Disconnect, clientID, sessi
 		if !matchLabelFilter(c, labelFilter) {
 			continue
 		}
-		c.Disconnect(disconnect)
+		closeOrDefer(c, disconnect, deferClient)
 	}
 	return nil
 }
@@ -625,7 +625,7 @@ func (h *connShard) allClientsSnapshot() []*Client {
 	return out
 }
 
-func (h *connShard) disconnect(user string, disconnect Disconnect, clientID string, sessionID string, whitelist []string, labelFilter *FilterNode) error {
+func (h *connShard) disconnect(user string, disconnect Disconnect, clientID string, sessionID string, whitelist []string, labelFilter *FilterNode, deferClient string) error {
 	userConnections := h.userConnections(user)
 	for _, c := range userConnections {
 		if stringInSlice(c.ID(), whitelist) {
@@ -640,7 +640,7 @@ func (h *connShard) disconnect(user string, disconnect Disconnect, clientID stri
 		if !matchLabelFilter(c, labelFilter) {
 			continue
 		}
-		c.Disconnect(disconnect)
+		closeOrDefer(c, disconnect, deferClient)
 	}
 	return nil
 }
