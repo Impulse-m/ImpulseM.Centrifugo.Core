@@ -768,7 +768,9 @@ type Disconnect struct {
 	Session     string                 `protobuf:"bytes,7,opt,name=session,proto3" json:"session,omitempty"`
 	LabelFilter *FilterNode            `protobuf:"bytes,8,opt,name=label_filter,json=labelFilter,proto3" json:"label_filter,omitempty"`
 	// See Subscribe.all_users.
-	AllUsers      bool `protobuf:"varint,9,opt,name=all_users,json=allUsers,proto3" json:"all_users,omitempty"`
+	AllUsers bool `protobuf:"varint,9,opt,name=all_users,json=allUsers,proto3" json:"all_users,omitempty"`
+	// Client ID whose close waits until its RPCs in flight have replied. Empty means no deferral.
+	DeferClient   string `protobuf:"bytes,1000,opt,name=defer_client,json=deferClient,proto3" json:"defer_client,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -864,6 +866,13 @@ func (x *Disconnect) GetAllUsers() bool {
 		return x.AllUsers
 	}
 	return false
+}
+
+func (x *Disconnect) GetDeferClient() string {
+	if x != nil {
+		return x.DeferClient
+	}
+	return ""
 }
 
 type SurveyRequest struct {
@@ -1217,7 +1226,7 @@ const file_control_proto_rawDesc = "" +
 	"\x04code\x18\x05 \x01(\rR\x04code\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\x128\n" +
 	"\flabel_filter\x18\a \x01(\v2\x15.controlpb.FilterNodeR\vlabelFilter\x12\x1b\n" +
-	"\tall_users\x18\b \x01(\bR\ballUsers\"\x91\x02\n" +
+	"\tall_users\x18\b \x01(\bR\ballUsers\"\xb5\x02\n" +
 	"\n" +
 	"Disconnect\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12\x1c\n" +
@@ -1228,7 +1237,8 @@ const file_control_proto_rawDesc = "" +
 	"\x06client\x18\x06 \x01(\tR\x06client\x12\x18\n" +
 	"\asession\x18\a \x01(\tR\asession\x128\n" +
 	"\flabel_filter\x18\b \x01(\v2\x15.controlpb.FilterNodeR\vlabelFilter\x12\x1b\n" +
-	"\tall_users\x18\t \x01(\bR\ballUsers\"C\n" +
+	"\tall_users\x18\t \x01(\bR\ballUsers\x12\"\n" +
+	"\fdefer_client\x18\xe8\a \x01(\tR\vdeferClient\"C\n" +
 	"\rSurveyRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x0e\n" +
 	"\x02op\x18\x02 \x01(\tR\x02op\x12\x12\n" +
