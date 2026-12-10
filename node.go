@@ -1477,15 +1477,15 @@ func (n *Node) Disconnect(userID string, opts ...DisconnectOption) error {
 		customDisconnect = *disconnectOpts.Disconnect
 	}
 	// Send disconnect control message to other nodes.
-	err := n.pubDisconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.allUsers, disconnectOpts.DeferClient)
+	err := n.pubDisconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.allUsers, disconnectOpts.deferClient)
 	if err != nil {
 		return err
 	}
 	// Disconnect on this node. Fleet-wide path when userID is empty and allUsers is set.
 	if userID == "" && disconnectOpts.allUsers {
-		return n.hub.disconnectAcrossUsers(customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.DeferClient)
+		return n.hub.disconnectAcrossUsers(customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.deferClient)
 	}
-	return n.hub.disconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.DeferClient)
+	return n.hub.disconnect(userID, customDisconnect, disconnectOpts.clientID, disconnectOpts.sessionID, disconnectOpts.ClientWhitelist, disconnectOpts.labelFilter, disconnectOpts.deferClient)
 }
 
 // Refresh user connection.

@@ -591,8 +591,8 @@ type DisconnectOptions struct {
 	// allUsers changes the meaning of an empty userID passed to Node.Disconnect.
 	// See SubscribeOptions.allUsers for the contract. Set via WithDisconnectAllUsers.
 	allUsers bool
-	// DeferClient is the client ID whose close waits for its RPCs in flight. Set via WithDisconnectDeferClient.
-	DeferClient string
+	// deferClient is the client ID whose close waits for its RPCs in flight. Set via WithDisconnectDeferClient.
+	deferClient string
 }
 
 // DisconnectOption is a type to represent various Disconnect options.

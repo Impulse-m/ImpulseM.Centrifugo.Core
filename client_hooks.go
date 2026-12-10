@@ -23,15 +23,8 @@ func (c *Client) OnDisconnectIfConnected(h DisconnectHandler) bool {
 // deferral decides the close then, and the disconnect given here is not used. A client which is still connecting is
 // closed once its connect completes, as with Disconnect.
 func (c *Client) BeginDisconnect(disconnect Disconnect) bool {
-	ds := c.deferStateOf()
-	for {
-		word := ds.word.Load()
-		if word&(deferredFlag|deferBegunFlag) != 0 {
-			return false
-		}
-		if ds.word.CompareAndSwap(word, word|deferBegunFlag) {
-			break
-		}
+	if !c.markCloseBegun() {
+		return false
 	}
 	if c.closing.Swap(true) {
 		return false

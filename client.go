@@ -335,8 +335,9 @@ type Client struct {
 	lastPing               int64
 	pingInterval           time.Duration
 	pongTimeout            time.Duration
-	pongAtWriteOn          bool // Set once in startWriter, see client_pong_at_write.go.
-	pingQueued             bool // Guarded by c.mu, see client_pong_at_write.go.
+	pongAtWriteOn          bool          // Set once in startWriter, see client_pong_at_write.go.
+	pingQueued             bool          // Guarded by c.mu, see client_pong_at_write.go.
+	deferWord              atomic.Uint32 // RPCs in flight and the deferred close flags, see client_defer.go. Fills padding after pingQueued.
 	eventHub               *clientEventHub
 	timer                  *time.Timer
 	timerCanceler          TimerCanceler // TimerCanceler if TimerScheduler is used.
@@ -3817,8 +3818,7 @@ func (c *Client) handleRPC(req *protocol.RPCRequest, cmd *protocol.Command, star
 	if c.eventHub.rpcHandler == nil {
 		return ErrorNotAvailable
 	}
-	deferral, admitted := c.admitRPC()
-	if !admitted {
+	if !c.admitRPC() {
 		return ErrorConnectionClosing
 	}
 
@@ -3829,7 +3829,7 @@ func (c *Client) handleRPC(req *protocol.RPCRequest, cmd *protocol.Command, star
 	}
 
 	cb := func(reply RPCReply, err error) {
-		defer c.finishRPC(deferral)
+		defer c.finishRPC()
 		if err != nil {
 			c.writeDisconnectOrErrorFlush("", protocol.FrameTypeRPC, cmd, err, started, rw)
 			return

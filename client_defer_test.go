@@ -67,7 +67,7 @@ func isClosedClient(client *Client) bool {
 
 // pendingDisconnectOf returns the disconnect stored for the deferred close of the client.
 func pendingDisconnectOf(client *Client) Disconnect {
-	return *client.ext.Load().deferral.Load().pending.Load()
+	return *client.ext.Load().deferPending.Load()
 }
 
 // holdRPC sets an RPC handler which keeps every callback, and admits one RPC, so a deferred close waits for it.
@@ -565,13 +565,80 @@ func TestHubDisconnectDeferClientSessionFilter(t *testing.T) {
 	})
 }
 
+func TestFinishRPCCalledTwiceKeepsRPCsAdmitted(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+	client, transport, _ := newDeferTestClient(t, node, "42")
+
+	require.True(t, client.admitRPC())
+	client.finishRPC()
+	client.finishRPC()
+
+	require.True(t, client.admitRPC())
+	require.False(t, client.Closing())
+	client.finishRPC()
+
+	client.DeferDisconnect(DisconnectForceNoReconnect)
+	requireClosed(t, transport)
+}
+
+func TestDeferDisconnectAfterCloseBegunChangesNothing(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+	client, transport, _ := newDeferTestClient(t, node, "42")
+
+	require.True(t, client.BeginDisconnect(DisconnectForceReconnect))
+	client.DeferDisconnect(DisconnectForceNoReconnect)
+
+	requireClosed(t, transport)
+	require.Equal(t, DisconnectForceReconnect.Code, transport.disconnect.Code)
+	if ext := client.ext.Load(); ext != nil {
+		require.Nil(t, ext.deferPending.Load())
+	}
+}
+
+func TestDisconnectIsTerminal(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		code     uint32
+		terminal bool
+	}{
+		{code: 3499, terminal: false},
+		{code: 3500, terminal: true},
+		{code: 3999, terminal: true},
+		{code: 4000, terminal: false},
+		{code: 4499, terminal: false},
+		{code: 4500, terminal: true},
+		{code: 4999, terminal: true},
+		{code: 5000, terminal: false},
+	}
+	for _, tt := range tests {
+		require.Equal(t, tt.terminal, Disconnect{Code: tt.code}.IsTerminal(), "code %d", tt.code)
+	}
+}
+
+// TestAdmitRPCAllocatesNothing is not parallel: testing.AllocsPerRun counts the allocations of the whole process. The
+// client is bare, so no goroutine of a node or a connection allocates while it counts.
+func TestAdmitRPCAllocatesNothing(t *testing.T) {
+	client := &Client{}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if client.admitRPC() {
+			client.finishRPC()
+		}
+	})
+	require.Zero(t, allocs)
+	require.Nil(t, client.ext.Load())
+}
+
 func BenchmarkClientRPCDeferral(b *testing.B) {
 	client := &Client{}
 	b.ReportAllocs()
 	for range b.N {
-		ds, admitted := client.admitRPC()
-		if admitted {
-			client.finishRPC(ds)
+		if client.admitRPC() {
+			client.finishRPC()
 		}
 	}
 }
