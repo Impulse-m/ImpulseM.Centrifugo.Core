@@ -300,6 +300,80 @@ func TestBeginDisconnectRacesDeferDisconnect(t *testing.T) {
 	}
 }
 
+func TestBeginDisconnectRacesDeferDisconnectWithRPC(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	for i := 0; i < 50; i++ {
+		client, transport, _ := newDeferTestClient(t, node, "42")
+		var held []RPCCallback
+		holdRPC(t, client, &held)
+		require.Len(t, held, 1)
+
+		var began atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			began.Store(client.BeginDisconnect(DisconnectForceReconnect))
+		}()
+		go func() {
+			defer wg.Done()
+			client.DeferDisconnect(DisconnectForceNoReconnect)
+		}()
+		wg.Wait()
+
+		if began.Load() {
+			// BeginDisconnect won the race: its close starts at once, whatever the RPC in flight does.
+			requireClosed(t, transport)
+			require.Equal(t, DisconnectForceReconnect.Code, transport.disconnect.Code)
+			held[0](RPCReply{}, nil)
+			continue
+		}
+
+		// The deferral won the race: no close starts before the held RPC callback is called.
+		require.True(t, client.deferredClose())
+		require.False(t, isClosedClient(client))
+		requireOpen(t, transport)
+
+		held[0](RPCReply{}, nil)
+		requireClosed(t, transport)
+		require.Equal(t, DisconnectForceNoReconnect.Code, transport.disconnect.Code)
+	}
+}
+
+func TestDeferDisconnectExpiryClosesAtOnce(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	ctx, cancelFn := context.WithCancel(context.Background())
+	transport := newTestTransport(cancelFn)
+	newCtx := SetCredentials(ctx, &Credentials{UserID: "42", ExpireAt: time.Now().Unix() + 60})
+	client, err := newClient(newCtx, node, transport)
+	require.NoError(t, err)
+	connectClientV2(t, client)
+
+	var held []RPCCallback
+	holdRPC(t, client, &held)
+	client.OnRefresh(func(_ RefreshEvent, cb RefreshCallback) {
+		cb(RefreshReply{Expired: true}, nil)
+	})
+
+	client.DeferDisconnect(DisconnectForceNoReconnect)
+	requireOpen(t, transport)
+
+	// The token expires while the RPC is in flight: the expiry closes the client at once, with its own disconnect.
+	client.expire()
+	requireClosed(t, transport)
+	require.Equal(t, DisconnectExpired.Code, transport.disconnect.Code)
+
+	// The late callback of the RPC finds the close begun, and does not start a second one.
+	held[0](RPCReply{}, nil)
+	require.Equal(t, DisconnectExpired.Code, transport.disconnect.Code)
+}
+
 func TestDeferDisconnectConcurrentRPCs(t *testing.T) {
 	t.Parallel()
 	node := defaultNodeNoHandlers()
@@ -438,6 +512,53 @@ func TestNodeDisconnectWithDeferClientOption(t *testing.T) {
 	require.NoError(t, node.Disconnect("u-node", WithDisconnectDeferClient(deferred.ID())))
 	requireWaitsForRPC(t, deferred)
 	require.Eventually(t, other.Closing, 2*time.Second, time.Millisecond)
+}
+
+// newDeferSessionClient connects a unidirectional client, which gets a session ID, so the session filter can name it.
+func newDeferSessionClient(t *testing.T, node *Node, userID string) *Client {
+	ctx, cancelFn := context.WithCancel(context.Background())
+	transport := newTestTransport(cancelFn)
+	transport.setUnidirectional(true)
+	transport.setProtocolVersion(ProtocolVersion2)
+	client := newTestClientCustomTransport(t, ctx, node, transport, userID)
+	connectClientV2(t, client)
+	return client
+}
+
+func TestHubDisconnectDeferClientSessionFilter(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	t.Run("SessionMatchesDeferClient", func(t *testing.T) {
+		deferred := newDeferSessionClient(t, node, "u-sess-1")
+		other := newDeferSessionClient(t, node, "u-sess-1")
+		require.NotEmpty(t, deferred.sessionID())
+		require.NotEqual(t, deferred.sessionID(), other.sessionID())
+		var held []RPCCallback
+		holdRPC(t, deferred, &held)
+
+		require.NoError(t, node.hub.disconnect("u-sess-1", DisconnectForceNoReconnect, "", deferred.sessionID(), nil, nil, deferred.ID()))
+		requireWaitsForRPC(t, deferred)
+		requireUntouched(t, other)
+
+		held[0](RPCReply{}, nil)
+		requireClosed(t, deferred.transport.(*testTransport))
+	})
+
+	t.Run("SessionExcludesDeferClient", func(t *testing.T) {
+		deferred := newDeferSessionClient(t, node, "u-sess-2")
+		other := newDeferSessionClient(t, node, "u-sess-2")
+		var held []RPCCallback
+		holdRPC(t, deferred, &held)
+
+		// The session filter names the other connection, so the deferred one is not matched and is not deferred.
+		require.NoError(t, node.hub.disconnect("u-sess-2", DisconnectForceNoReconnect, "", other.sessionID(), nil, nil, deferred.ID()))
+		requireUntouched(t, deferred)
+		require.Eventually(t, other.Closing, 2*time.Second, time.Millisecond)
+
+		held[0](RPCReply{}, nil)
+	})
 }
 
 func BenchmarkClientRPCDeferral(b *testing.B) {
