@@ -73,10 +73,10 @@ func (c *Client) DeferDisconnect(disconnect Disconnect) {
 func (ds *deferState) mergePending(disconnect Disconnect) {
 	for {
 		stored := ds.pending.Load()
-		if stored != nil && !(isTerminalDisconnect(disconnect) && !isTerminalDisconnect(*stored)) {
+		if stored != nil && (!isTerminalDisconnect(disconnect) || isTerminalDisconnect(*stored)) {
 			return
 		}
-		var next Disconnect = disconnect
+		next := disconnect
 		if ds.pending.CompareAndSwap(stored, &next) {
 			return
 		}
@@ -143,7 +143,7 @@ func (c *Client) finishRPC(ds *deferState) {
 // startDeferredClose starts the close with the pending disconnect. It ignores the deferred flag, since the deferral has
 // decided to close, but it swaps closing as BeginDisconnect does, so the close starts once.
 func (c *Client) startDeferredClose(ds *deferState) {
-	var disconnect Disconnect = DisconnectForceNoReconnect
+	disconnect := DisconnectForceNoReconnect
 	if pending := ds.pending.Load(); pending != nil {
 		disconnect = *pending
 	}

@@ -107,12 +107,10 @@ func TestDeferDisconnectRepliesBeforeClose(t *testing.T) {
 	held[0](RPCReply{Data: []byte(`{}`)}, nil)
 	requireClosed(t, transport)
 
-	frames := drainFrames(sink)
-	replyAt := strings.Index(frames, `"id":2`)
-	pushAt := strings.Index(frames, `"disconnect"`)
-	require.NotEqual(t, -1, replyAt)
-	require.NotEqual(t, -1, pushAt)
-	require.Less(t, replyAt, pushAt)
+	// The test transport is bidirectional, so the disconnect goes in the transport close, not in a push. A frame
+	// written after the close never reaches the sink (Write returns io.EOF then), so a reply in the sink was written
+	// before the close.
+	require.Contains(t, drainFrames(sink), `"id":2`)
 	require.Equal(t, DisconnectForceNoReconnect.Code, transport.disconnect.Code)
 }
 
@@ -160,7 +158,13 @@ func TestDeferDisconnectRefusesCommands(t *testing.T) {
 		require.True(t, ok)
 	}
 	require.Equal(t, 1, rpcCalls)
-	require.Equal(t, 4, strings.Count(drainFrames(sink), `"code":399`))
+	// Replies go through the write queue, which a goroutine of the writer flushes, so collect frames until all four
+	// refusals are written.
+	var frames strings.Builder
+	require.Eventually(t, func() bool {
+		frames.WriteString(drainFrames(sink))
+		return strings.Count(frames.String(), `"code":399`) == 4
+	}, 2*time.Second, 10*time.Millisecond)
 	require.NotContains(t, client.channels, "test")
 
 	// A pong is not a command, so it is still handled during the deferral.
