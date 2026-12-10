@@ -2161,6 +2161,9 @@ func (c *Client) dispatchCommand(cmd *protocol.Command, cmdSize int) (*Disconnec
 	if handleErr != nil {
 		return c.handleCommandDispatchError(metricChannel, cmd, frameType, handleErr, started)
 	}
+	if c.deferredClose() {
+		return c.handleCommandDispatchError(metricChannel, cmd, frameType, ErrorConnectionClosing, started)
+	}
 
 	if cmd.Connect != nil {
 		handleErr = c.handleConnect(cmd.Connect, cmd, started, nil)
@@ -3814,6 +3817,10 @@ func (c *Client) handleRPC(req *protocol.RPCRequest, cmd *protocol.Command, star
 	if c.eventHub.rpcHandler == nil {
 		return ErrorNotAvailable
 	}
+	deferral, admitted := c.admitRPC()
+	if !admitted {
+		return ErrorConnectionClosing
+	}
 
 	event := RPCEvent{
 		Method: req.Method,
@@ -3822,6 +3829,7 @@ func (c *Client) handleRPC(req *protocol.RPCRequest, cmd *protocol.Command, star
 	}
 
 	cb := func(reply RPCReply, err error) {
+		defer c.finishRPC(deferral)
 		if err != nil {
 			c.writeDisconnectOrErrorFlush("", protocol.FrameTypeRPC, cmd, err, started, rw)
 			return

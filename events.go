@@ -500,7 +500,8 @@ type RPCReply struct {
 // with connection RPCEvent.
 type RPCCallback func(RPCReply, error)
 
-// RPCHandler must handle incoming command from client.
+// RPCHandler must handle incoming command from client. The callback must be called exactly once per call: a call which
+// is never answered keeps a deferred close of the connection waiting until the transport closes.
 type RPCHandler func(RPCEvent, RPCCallback)
 
 // MessageEvent contains fields related to message request.

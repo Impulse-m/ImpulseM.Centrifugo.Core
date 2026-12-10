@@ -260,11 +260,11 @@ func TestHubDisconnect(t *testing.T) {
 	}
 
 	// Disconnect not existed user.
-	err := n.hub.disconnect("1", DisconnectForceNoReconnect, "", "", nil, nil)
+	err := n.hub.disconnect("1", DisconnectForceNoReconnect, "", "", nil, nil, "")
 	require.NoError(t, err)
 
 	// Disconnect subscribed user.
-	err = n.hub.disconnect("42", DisconnectForceNoReconnect, "", "", nil, nil)
+	err = n.hub.disconnect("42", DisconnectForceNoReconnect, "", "", nil, nil, "")
 	require.NoError(t, err)
 	select {
 	case <-client.transport.(*testTransport).closeCh:
@@ -279,7 +279,7 @@ func TestHubDisconnect(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	// Disconnect subscribed user with reconnect.
-	err = n.hub.disconnect("24", DisconnectForceReconnect, "", "", nil, nil)
+	err = n.hub.disconnect("24", DisconnectForceReconnect, "", "", nil, nil, "")
 	require.NoError(t, err)
 	select {
 	case <-clientWithReconnect.transport.(*testTransport).closeCh:
@@ -329,7 +329,7 @@ func TestHubDisconnect_ClientWhitelist(t *testing.T) {
 	whitelist := []string{clientToKeep.ID()}
 
 	// Disconnect not existed user.
-	err := n.hub.disconnect("12", DisconnectConnectionLimit, "", "", whitelist, nil)
+	err := n.hub.disconnect("12", DisconnectConnectionLimit, "", "", whitelist, nil, "")
 	require.NoError(t, err)
 
 	select {
@@ -385,7 +385,7 @@ func TestHubOperationsWithClientID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, n.hub.NumSubscriptions())
 
-	err = n.hub.disconnect("12", DisconnectConnectionLimit, clientToDisconnect, "", nil, nil)
+	err = n.hub.disconnect("12", DisconnectConnectionLimit, clientToDisconnect, "", nil, nil, "")
 	require.NoError(t, err)
 
 	select {
@@ -451,7 +451,7 @@ func TestHubOperationsWithSessionID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, n.hub.NumSubscriptions())
 
-	err = n.hub.disconnect("12", DisconnectConnectionLimit, "", sessionToDisconnect, nil, nil)
+	err = n.hub.disconnect("12", DisconnectConnectionLimit, "", sessionToDisconnect, nil, nil, "")
 	require.NoError(t, err)
 
 	select {
@@ -1219,7 +1219,7 @@ func BenchmarkHubDisconnect_LabelFilter(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = n.hub.disconnect("u-bench", DisconnectForceNoReconnect, "", "", nil, f)
+		_ = n.hub.disconnect("u-bench", DisconnectForceNoReconnect, "", "", nil, f, "")
 	}
 }
 

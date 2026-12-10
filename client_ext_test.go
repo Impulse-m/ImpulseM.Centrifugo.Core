@@ -46,4 +46,14 @@ func BenchmarkClientExt(b *testing.B) {
 			client.mu.Unlock()
 		}
 	})
+	b.Run("RPC", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			client := &Client{}
+			ds, admitted := client.admitRPC()
+			if admitted {
+				client.finishRPC(ds)
+			}
+		}
+	})
 }
