@@ -13,7 +13,7 @@ jobs:
           # Must not be newer than the Go version golangci-lint is built with.
           go-version: "1.26"
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: v2.14.0
           args: --timeout 3m0s --verbose
