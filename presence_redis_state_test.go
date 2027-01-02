@@ -5,7 +5,6 @@ package centrifuge
 import (
 	"context"
 	"errors"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -658,46 +657,18 @@ func luaNonEmptyLines(script string) []string {
 	return lines
 }
 
-// luaScriptBody returns the non-empty lines of a script after its header, which ends with the last
-// "-- ARGV[" line.
-func luaScriptBody(source string) []string {
-	lines := strings.Split(source, "\n")
-	start := 0
-	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "-- ARGV[") {
-			start = i + 1
-		}
-	}
-	return luaNonEmptyLines(strings.Join(lines[start:], "\n"))
-}
-
-// containsLuaLines reports whether the needle lines are a run of consecutive non-empty lines of the script.
-func containsLuaLines(script string, needle []string) bool {
-	lines := luaNonEmptyLines(script)
-	for i := 0; i+len(needle) <= len(lines); i++ {
-		if slices.Equal(lines[i:i+len(needle)], needle) {
-			return true
-		}
-	}
-	return false
-}
-
-// luaExpiredCleanup returns the expired entries cleanup of a script: the lines from its local expired
-// statement to the end of the if that removes the entries. The expiry argument is written as ARGV[now], so
-// that the copies of the cleanup in other scripts compare equal.
-func luaExpiredCleanup(source string, expiryArg string) []string {
+// luaBlock returns the lines of a script from the first one which starts with the prefix to the end of the block which
+// that line, or the next ones, open.
+func luaBlock(source string, prefix string) []string {
 	var block []string
 	depth := 0
-	inside := false
 	for _, line := range luaNonEmptyLines(source) {
-		if !inside {
-			if !strings.HasPrefix(line, `local expired = redis.call("zrangebyscore"`) {
-				continue
-			}
-			inside = true
+		if len(block) == 0 && !strings.HasPrefix(line, prefix) {
+			continue
 		}
-		block = append(block, strings.ReplaceAll(line, expiryArg, "ARGV[now]"))
+		block = append(block, line)
 		switch {
+		case strings.HasPrefix(line, "elseif "):
 		case strings.HasSuffix(line, " then"), strings.HasSuffix(line, " do"):
 			depth++
 		case line == "end":
@@ -710,14 +681,29 @@ func luaExpiredCleanup(source string, expiryArg string) []string {
 	return block
 }
 
-// TestRedisChannelStateScriptsKeepPresenceBodies fails when the upstream presence scripts change and the
-// channel state scripts keep the old body: the state scripts embed the bodies of the upstream scripts. The
+// luaExpiredCleanup returns the expired entries cleanup of a script: the lines from its local expired
+// statement to the end of the if that removes the entries. The expiry argument is written as ARGV[now], so
+// that the copies of the cleanup in other scripts compare equal.
+func luaExpiredCleanup(source string, expiryArg string) []string {
+	block := luaBlock(source, `local expired = redis.call("zrangebyscore"`)
+	for i, line := range block {
+		block[i] = strings.ReplaceAll(line, expiryArg, "ARGV[now]")
+	}
+	return block
+}
+
+// TestRedisChannelStateScriptsKeepPresenceBodies fails when the parts of the upstream presence scripts which the
+// channel state scripts copy change, and the copies do not: the per-user block of the add and of the removal. The
 // cleanup of the expired entries is bounded in the state scripts only, and the two state scripts must agree on it.
 func TestRedisChannelStateScriptsKeepPresenceBodies(t *testing.T) {
-	require.True(t, containsLuaLines(presenceStateAddScriptSource, luaScriptBody(addPresenceScriptSource)),
-		"presence_state_add.lua does not contain the body of presence_add.lua")
-	require.True(t, containsLuaLines(presenceStateRemScriptSource, luaScriptBody(remPresenceScriptSource)),
-		"presence_state_rem.lua does not contain the body of presence_rem.lua")
+	const addUser = `if ARGV[6] ~= '0' then`
+	require.Contains(t, luaBlock(addPresenceScriptSource, addUser), `redis.call("hincrby", KEYS[4], ARGV[5], 1)`)
+	require.Equal(t, luaBlock(addPresenceScriptSource, addUser), luaBlock(presenceStateAddScriptSource, addUser),
+		"presence_state_add.lua does not keep the per-user block of presence_add.lua")
+	const remUser = `if ARGV[3] ~= '0' and clientExists then`
+	require.Contains(t, luaBlock(remPresenceScriptSource, remUser), `redis.call("hdel", KEYS[4], ARGV[2])`)
+	require.Equal(t, luaBlock(remPresenceScriptSource, remUser), luaBlock(presenceStateRemScriptSource, remUser),
+		"presence_state_rem.lua does not keep the per-user block of presence_rem.lua")
 
 	require.NotEmpty(t, luaExpiredCleanup(presenceScriptSource, "ARGV[1]"), "presence_get.lua has no cleanup of the expired entries")
 	// The state scripts bound their cleanup to one batch per call, so their cleanup differs from presence_get.lua on

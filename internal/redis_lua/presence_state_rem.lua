@@ -1,5 +1,5 @@
 -- Remove client presence and arm the vacated channel state event when the channel has no clients left.
--- The presence part is the body of presence_rem.lua, unchanged.
+-- The presence part is the one of presence_rem.lua without its sweep. The per-user block is a copy.
 -- KEYS[1] - presence set key
 -- KEYS[2] - presence hash key
 -- KEYS[3] - per-user zset key
@@ -16,16 +16,9 @@
 -- ARGV[8] - expired entries removed per call
 -- Returns 1 when the client was present, 0 otherwise.
 
--- Only a client that was in the hash arms the vacated event: a repeated remove must not send another one.
-local existed = redis.call("hexists", KEYS[2], ARGV[1]) == 1
-
-local clientExists = false
-if ARGV[3] ~= '0' then
-    -- Check if client ID exists in hash.
-    clientExists = redis.call("hexists", KEYS[2], ARGV[1]) == 1
-end
-
-redis.call("hdel", KEYS[2], ARGV[1])
+-- HDEL returns 1 when the client was present. Only then the vacated event is armed: a repeated remove must not send
+-- another one.
+local clientExists = redis.call("hdel", KEYS[2], ARGV[1]) == 1
 if ARGV[4] == '0' then
     redis.call("zrem", KEYS[1], ARGV[1])
 end
@@ -57,7 +50,7 @@ if ARGV[4] == '0' then
 end
 
 -- The vacated event always goes through the pending zset, so a quick reconnect cancels it.
-if existed and redis.call("hlen", KEYS[2]) == 0 then
+if clientExists and redis.call("hlen", KEYS[2]) == 0 then
     redis.call("zadd", KEYS[5], ARGV[7], ARGV[5])
     redis.call("zrem", KEYS[6], ARGV[5])
 end
@@ -65,4 +58,4 @@ end
 if more and redis.call("hlen", KEYS[2]) > 0 then
     redis.call("zadd", KEYS[6], tonumber(ARGV[6]) * 1000, ARGV[5])
 end
-return existed and 1 or 0
+return clientExists and 1 or 0

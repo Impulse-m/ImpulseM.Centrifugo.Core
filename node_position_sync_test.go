@@ -18,7 +18,7 @@ const positionSyncTestCheckDelay = time.Minute
 
 var errPositionSyncTestBoom = errors.New("position sync test boom")
 
-// testClock is a goroutine-safe fake clock. Time moves only when it is set or advanced.
+// testClock is a goroutine-safe fake clock. Time moves only when it is set.
 type testClock struct {
 	unixNano atomic.Int64
 }
@@ -35,10 +35,6 @@ func (c *testClock) now() time.Time {
 
 func (c *testClock) set(t time.Time) {
 	c.unixNano.Store(t.UnixNano())
-}
-
-func (c *testClock) advance(d time.Duration) {
-	c.unixNano.Add(int64(d))
 }
 
 // metricValue returns the current value of a counter or a gauge, read the way upstream tests read metrics.
@@ -73,12 +69,6 @@ func newPositionSyncTestStream(top StreamPosition) *positionSyncTestStream {
 		return nil, s.top, nil
 	}
 	return s
-}
-
-func (s *positionSyncTestStream) setTop(top StreamPosition) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.top = top
 }
 
 func (s *positionSyncTestStream) setErr(err error) {

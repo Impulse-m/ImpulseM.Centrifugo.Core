@@ -1,5 +1,6 @@
 -- Add presence information and emit the occupied channel state event.
--- The presence part is the body of presence_add.lua, unchanged.
+-- The presence part is the one of presence_add.lua without its sweep and without ordered presence: channels with channel
+-- state have their own check of expired entries, see presence_state_check.lua. The per-user block is a copy.
 -- KEYS[1] - presence zset key
 -- KEYS[2] - presence hash key
 -- KEYS[3] - per-user zset key
@@ -27,34 +28,35 @@
 -- vacated event has been armed or sent for them yet.
 local occupied = redis.call("hlen", KEYS[2]) > 0 or redis.call("zscore", KEYS[7], ARGV[8]) ~= false
 
--- Check if client ID is new.
-local isNewClient = false
-if ARGV[6] ~= '0' then
-    isNewClient = redis.call("hexists", KEYS[2], ARGV[3]) == 0
-end
+local fieldTTL = ARGV[7] ~= '0'
+local keyExpire = ARGV[1]
 
--- Add per-client presence.
+-- Add per-client presence. HSET returns 1 when it created the field: the client is new.
 local added = redis.call("hset", KEYS[2], ARGV[3], ARGV[4])
-redis.call("expire", KEYS[2], ARGV[1])
-if ARGV[7] == '0' then
+local isNewClient = added == 1
+redis.call("expire", KEYS[2], keyExpire)
+if not fieldTTL then
     redis.call("zadd", KEYS[1], ARGV[2], ARGV[3])
-    redis.call("expire", KEYS[1], ARGV[1])
+    redis.call("expire", KEYS[1], keyExpire)
 else
     redis.call("hexpire", KEYS[2], ARGV[1], "FIELDS", "1", ARGV[3])
 end
 
--- Add per-user information.
+-- Add per-user information, see presence_add.lua.
 if ARGV[6] ~= '0' then
     if isNewClient then
         redis.call("hincrby", KEYS[4], ARGV[5], 1)
     end
-    redis.call("expire", KEYS[4], ARGV[1])
-    if ARGV[7] == '0' then
-        redis.call("zadd", KEYS[3], ARGV[2], ARGV[5])
-        redis.call("expire", KEYS[3], ARGV[1])
-    else
+    if not fieldTTL then
+        if redis.call("zadd", KEYS[3], ARGV[2], ARGV[5]) == 1 and not isNewClient then
+            redis.call("hincrby", KEYS[4], ARGV[5], 1)
+        end
+        redis.call("expire", KEYS[3], keyExpire)
+    elseif redis.call("hexpire", KEYS[4], ARGV[1], "FIELDS", "1", ARGV[5])[1] == -2 then
+        redis.call("hincrby", KEYS[4], ARGV[5], 1)
         redis.call("hexpire", KEYS[4], ARGV[1], "FIELDS", "1", ARGV[5])
     end
+    redis.call("expire", KEYS[4], keyExpire)
 end
 
 -- The presence of the channel can be gone at expire at; any add cancels a pending vacated event.
