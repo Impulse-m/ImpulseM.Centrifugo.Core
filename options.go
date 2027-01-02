@@ -152,6 +152,7 @@ type SubscribeOptions struct {
 	EmitPresence bool
 	// EmitJoinLeave turns on emitting Join and Leave events from the subscribing client.
 	// See also PushJoinLeave if you want current client to receive join/leave messages.
+	// Join and leave are published by the PresenceManager: without one there are none.
 	EmitJoinLeave bool
 	// PushJoinLeave turns on receiving channel Join and Leave events by the client.
 	// Subscriptions which emit join/leave events should have EmitJoinLeave on.
@@ -198,6 +199,13 @@ type SubscribeOptions struct {
 	// HistoryMetaTTL allows to override default (set in Config.HistoryMetaTTL) history
 	// meta information expiration time.
 	HistoryMetaTTL time.Duration
+	// HistoryMetaTTLInitial allows to override Config.HistoryMetaTTLInitial for this
+	// subscription: the TTL of the channel's meta until its first publication. Must be
+	// at least 3 × Config.ClientChannelPositionCheckDelay, otherwise the subscription
+	// fails with an internal error. Zero value means using Config.HistoryMetaTTLInitial,
+	// a negative one turns it off for the channel. The meta is shared by the channel: use the same value for every subscription
+	// and history call of a channel, see Config.HistoryMetaTTLInitial.
+	HistoryMetaTTLInitial time.Duration
 	// RecoveryMaxPublicationLimit allows to override Config.RecoveryMaxPublicationLimit
 	// for this subscription: the maximum number of publications recovered on subscribe.
 	// A subscription which missed more is not recovered. Useful for channels whose
@@ -390,6 +398,13 @@ func WithSubscribeSource(source uint8) SubscribeOption {
 func WithSubscribeHistoryMetaTTL(metaTTL time.Duration) SubscribeOption {
 	return func(opts *SubscribeOptions) {
 		opts.HistoryMetaTTL = metaTTL
+	}
+}
+
+// WithSubscribeHistoryMetaTTLInitial allows setting SubscribeOptions.HistoryMetaTTLInitial.
+func WithSubscribeHistoryMetaTTLInitial(ttl time.Duration) SubscribeOption {
+	return func(opts *SubscribeOptions) {
+		opts.HistoryMetaTTLInitial = ttl
 	}
 }
 
@@ -680,5 +695,12 @@ func WithHistoryFilter(filter HistoryFilter) HistoryOption {
 func WithHistoryMetaTTL(metaTTL time.Duration) HistoryOption {
 	return func(opts *HistoryOptions) {
 		opts.MetaTTL = metaTTL
+	}
+}
+
+// WithHistoryMetaTTLInitial allows setting HistoryOptions.MetaTTLInitial.
+func WithHistoryMetaTTLInitial(ttl time.Duration) HistoryOption {
+	return func(opts *HistoryOptions) {
+		opts.MetaTTLInitial = ttl
 	}
 }

@@ -1,12 +1,14 @@
 package centrifuge
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,11 @@ const (
 	// Sentinel connection at the same moment the master dies and Redis PUB/SUB
 	// does not replay the missed message.
 	sentinelTopologyRefreshInterval = 5 * time.Second
+
+	// Delays between connection attempts made during StartupWaitTimeout grow
+	// from the initial one to the max one, each shortened by a random jitter.
+	redisStartupWaitInitialDelay = 100 * time.Millisecond
+	redisStartupWaitMaxDelay     = 5 * time.Second
 )
 
 type RedisShard struct {
@@ -46,6 +53,123 @@ type RedisShard struct {
 	isCluster     bool
 	isSentinel    bool
 	finalAddress  []string
+	// alwaysRESP2: the client speaks RESP2 (ForceRESP2, force_resp2).
+	alwaysRESP2 bool
+	// lineages detect new lineages of the server's data, one per key prefix
+	// (see redis_lineage.go).
+	lineagesMu sync.RWMutex
+	lineages   map[string]*redisLineage
+	// conns are the connections the client dialed.
+	conns *redisConnSet
+	// logNode logs READONLY reconnects (see ensureLineage).
+	logNode *Node
+}
+
+// lineageFor returns the lineage of a key prefix on the shard.
+func (s *RedisShard) lineageFor(prefix string) *redisLineage {
+	s.lineagesMu.RLock()
+	l, ok := s.lineages[prefix]
+	s.lineagesMu.RUnlock()
+	if ok {
+		return l
+	}
+	s.lineagesMu.Lock()
+	defer s.lineagesMu.Unlock()
+	if l, ok := s.lineages[prefix]; ok {
+		return l
+	}
+	if s.lineages == nil {
+		s.lineages = map[string]*redisLineage{}
+	}
+	l = newRedisLineage(s, prefix)
+	s.lineages[prefix] = l
+	return l
+}
+
+// ensureLineage gives a shard not made by NewRedisShard what lineages need,
+// and the node whose logger tells about READONLY reconnects (the first one).
+func (s *RedisShard) ensureLineage(n *Node) {
+	s.lineagesMu.Lock()
+	defer s.lineagesMu.Unlock()
+	if s.conns == nil {
+		s.conns = &redisConnSet{conns: map[*trackedConn]struct{}{}}
+	}
+	if s.logNode == nil {
+		s.logNode = n
+	}
+}
+
+// redisConnSet tracks the open connections of a shard's client.
+type redisConnSet struct {
+	mu       sync.Mutex
+	conns    map[*trackedConn]struct{}
+	lastDrop time.Time
+}
+
+type trackedConn struct {
+	net.Conn
+	set  *redisConnSet
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.set.mu.Lock()
+		delete(c.set.conns, c)
+		c.set.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func (s *redisConnSet) add(conn net.Conn) net.Conn {
+	tc := &trackedConn{Conn: conn, set: s}
+	s.mu.Lock()
+	s.conns[tc] = struct{}{}
+	s.mu.Unlock()
+	return tc
+}
+
+// redisReadOnlyDropInterval is the least time between two drops of a shard's
+// connections on READONLY: the address may still point at the old server for
+// a while.
+var redisReadOnlyDropInterval = 2 * time.Second
+
+// dropAll closes every connection, at most once per redisReadOnlyDropInterval.
+// It reports whether it did.
+func (s *redisConnSet) dropAll() bool {
+	s.mu.Lock()
+	if time.Since(s.lastDrop) < redisReadOnlyDropInterval {
+		s.mu.Unlock()
+		return false
+	}
+	s.lastDrop = time.Now()
+	conns := make([]*trackedConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return true
+}
+
+// noteError reacts to a command error: a READONLY reply outside Redis Cluster
+// means the address now leads to a replica (a failover behind one address,
+// centrifugo#1320), so the connections are dropped and dialed again.
+func (s *RedisShard) noteError(err error) {
+	if err == nil || s.isCluster || !isReadOnly(err) {
+		return
+	}
+	s.lineagesMu.RLock()
+	conns, n := s.conns, s.logNode
+	s.lineagesMu.RUnlock()
+	if conns == nil || !conns.dropAll() {
+		return
+	}
+	if n != nil && n.logEnabled(LogLevelWarn) {
+		n.logger.log(newLogEntry(LogLevelWarn, "redis: READONLY reply, the server was demoted; reconnecting", map[string]any{"address": s.string()}))
+	}
 }
 
 var knownRedisURLPrefixes = []string{
@@ -214,15 +338,12 @@ func optionsFromAddress(address string, options rueidis.ClientOption) (fromAddre
 	return result, nil
 }
 
-// NewRedisShard initializes new Redis shard.
-func NewRedisShard(_ *Node, conf RedisShardConfig) (*RedisShard, error) {
-	if conf.ConnectTimeout == 0 {
-		conf.ConnectTimeout = defaultRedisConnectTimeout
-	}
-	if conf.IOTimeout == 0 {
-		conf.IOTimeout = defaultRedisIOTimeout
-	}
-	options := rueidis.ClientOption{
+// redisClientOptions builds the rueidis options of a shard from its config
+// (with ConnectTimeout and IOTimeout already set). It reports whether the
+// shard is a Redis Cluster or a Sentinel setup, and whether a replica client
+// is enabled.
+func redisClientOptions(conf RedisShardConfig) (options rueidis.ClientOption, isCluster bool, isSentinel bool, replicaClientEnabled bool, err error) {
+	options = rueidis.ClientOption{
 		SelectDB:         conf.DB,
 		ConnWriteTimeout: conf.IOTimeout,
 		TLSConfig:        conf.TLSConfig,
@@ -274,13 +395,11 @@ func NewRedisShard(_ *Node, conf RedisShardConfig) (*RedisShard, error) {
 		}
 	}
 
-	var isCluster bool
-	var isSentinel bool
-	replicaClientEnabled := conf.ReplicaClientEnabled
+	replicaClientEnabled = conf.ReplicaClientEnabled
 
 	if len(conf.SentinelAddresses) > 0 {
 		isSentinel = true
-		options.InitAddress = conf.SentinelAddresses
+		options.InitAddress = slices.Clone(conf.SentinelAddresses)
 		options.Sentinel = rueidis.SentinelOption{
 			TLSConfig:  conf.SentinelTLSConfig,
 			MasterSet:  conf.SentinelMasterName,
@@ -290,12 +409,11 @@ func NewRedisShard(_ *Node, conf RedisShardConfig) (*RedisShard, error) {
 		}
 	} else if len(conf.ClusterAddresses) > 0 {
 		isCluster = true
-		options.InitAddress = conf.ClusterAddresses
+		options.InitAddress = slices.Clone(conf.ClusterAddresses)
 	} else {
-		var err error
 		addressOpts, err := optionsFromAddress(conf.Address, options)
 		if err != nil {
-			return nil, fmt.Errorf("error processing Redis address: %v", err)
+			return rueidis.ClientOption{}, false, false, false, fmt.Errorf("error processing Redis address: %v", err)
 		}
 		options, isCluster, isSentinel, replicaClientEnabled =
 			addressOpts.ClientOption, addressOpts.IsCluster, addressOpts.IsSentinel, addressOpts.ReplicaClientEnabled
@@ -303,12 +421,68 @@ func NewRedisShard(_ *Node, conf RedisShardConfig) (*RedisShard, error) {
 
 	if isSentinel {
 		if options.Sentinel.MasterSet == "" {
-			return nil, errors.New("sentinel master name must be configured for Redis Sentinel setup")
+			return rueidis.ClientOption{}, false, false, false, errors.New("sentinel master name must be configured for Redis Sentinel setup")
 		}
 		options.Sentinel.TopologyRefreshInterval = sentinelTopologyRefreshInterval
+		// Sentinel connections get the connect timeout and keep-alive of the
+		// data connections. rueidis dials Sentinels with Sentinel.Dialer only,
+		// and a zero dialer has no connect timeout and no keep-alive PING. A
+		// Sentinel whose packets are silently dropped then holds the client:
+		// a dial waits for the kernel to give up, a request without an answer
+		// waits for TCP retransmissions, and the topology refresh waits behind
+		// both. Meanwhile the client stays on the old master's address after a
+		// failover (centrifugo#1325).
+		options.Sentinel.Dialer = options.Dialer
+	}
+	return options, isCluster, isSentinel, replicaClientEnabled, nil
+}
+
+// NewRedisShard initializes new Redis shard.
+func NewRedisShard(node *Node, conf RedisShardConfig) (*RedisShard, error) {
+	if conf.ConnectTimeout == 0 {
+		conf.ConnectTimeout = defaultRedisConnectTimeout
+	}
+	if conf.IOTimeout == 0 {
+		conf.IOTimeout = defaultRedisIOTimeout
+	}
+	options, isCluster, isSentinel, replicaClientEnabled, err := redisClientOptions(conf)
+	if err != nil {
+		return nil, err
 	}
 
-	client, err := rueidis.NewClient(options)
+	// Track the connections the client dials, so a READONLY reply (a demoted
+	// server behind the same address, centrifugo#1320) can drop them: the
+	// client then dials again and resolves the address again.
+	conns := &redisConnSet{conns: map[*trackedConn]struct{}{}}
+	userDial := options.DialCtxFn
+	options.DialCtxFn = func(ctx context.Context, dst string, dialer *net.Dialer, tlsConfig *tls.Config) (net.Conn, error) {
+		var conn net.Conn
+		var err error
+		if userDial != nil {
+			conn, err = userDial(ctx, dst, dialer, tlsConfig)
+		} else if tlsConfig != nil {
+			td := tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+			conn, err = td.DialContext(ctx, "tcp", dst)
+		} else {
+			conn, err = dialer.DialContext(ctx, "tcp", dst)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return conns.add(conn), nil
+	}
+
+	// rueidis.NewClient shuffles options.InitAddress in place: a copy of the
+	// configured addresses, so shards made from one configuration don't
+	// reorder each other's addresses while they are read (see string).
+	// One deadline for both clients: StartupWaitTimeout bounds how long
+	// NewRedisShard blocks in total.
+	var startupDeadline time.Time
+	if conf.StartupWaitTimeout > 0 {
+		startupDeadline = time.Now().Add(conf.StartupWaitTimeout)
+	}
+
+	client, err := newRedisClient(node, options, startupDeadline)
 	if err != nil {
 		return nil, fmt.Errorf("error creating Redis client: %v", err)
 	}
@@ -320,28 +494,144 @@ func NewRedisShard(_ *Node, conf RedisShardConfig) (*RedisShard, error) {
 	}
 
 	shard := &RedisShard{
+		conns:        conns,
 		config:       conf,
+		alwaysRESP2:  options.AlwaysRESP2,
 		isCluster:    isCluster,
 		isSentinel:   isSentinel,
 		closeCh:      make(chan struct{}),
-		finalAddress: options.InitAddress,
+		finalAddress: slices.Clone(options.InitAddress),
 	}
 
 	shard.client = client
 
 	if replicaClientEnabled {
 		if !isCluster && !isSentinel {
+			client.Close()
 			return nil, errors.New("replica client may be enabled only in cluster and sentinel mode")
 		}
 		options.ReplicaOnly = true
-		replicaClient, err := rueidis.NewClient(options)
+		replicaClient, err := newRedisClient(node, options, startupDeadline)
 		if err != nil {
+			client.Close()
 			return nil, fmt.Errorf("error creating Redis replica client: %w", err)
 		}
 		shard.replicaClient = replicaClient
 	}
 
 	return shard, nil
+}
+
+// newRedisClient creates a Redis client. Without a deadline it makes one
+// attempt. With it, it keeps trying until Redis accepts a connection and
+// answers PING, so a Redis which is not reachable yet or still loads its
+// dataset is waited for until the deadline.
+func newRedisClient(node *Node, options rueidis.ClientOption, deadline time.Time) (rueidis.Client, error) {
+	if deadline.IsZero() {
+		return rueidis.NewClient(options)
+	}
+	connect := func() (rueidis.Client, error) {
+		client, err := rueidis.NewClient(options)
+		if err != nil {
+			return nil, err
+		}
+		// An address may set io_timeout to zero, the client then uses a
+		// default of its own: a zero timeout here would fail every PING.
+		ioTimeout := options.ConnWriteTimeout
+		if ioTimeout <= 0 {
+			ioTimeout = defaultRedisIOTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+		defer cancel()
+		if err := client.Do(ctx, client.B().Ping().Build()).Error(); err != nil {
+			client.Close()
+			return nil, err
+		}
+		return client, nil
+	}
+	onRetry := func(err error, delay time.Duration) {
+		if node == nil {
+			return
+		}
+		node.logger.log(newLogEntry(LogLevelInfo, "waiting for Redis on startup", map[string]any{
+			"address":  strings.Join(options.InitAddress, ","),
+			"error":    err.Error(),
+			"retry_in": delay.String(),
+		}))
+	}
+	return waitForRedisStartup(deadline, connect, onRetry)
+}
+
+// errRedisStartupWaitTimeout is returned when the startup deadline passes with
+// no failed attempt to report.
+var errRedisStartupWaitTimeout = errors.New("timeout waiting for Redis on startup")
+
+// waitForRedisStartup calls connect until it succeeds, fails with an error
+// which waiting can't fix, or the deadline passes. In the last case it returns
+// the error of the last failed attempt. It calls onRetry before each delay.
+//
+// The deadline bounds the attempts too: an attempt takes up to ConnectTimeout
+// plus IOTimeout, so one still in flight at the deadline is left to finish in
+// the background, and a client it then creates is closed.
+func waitForRedisStartup(
+	deadline time.Time,
+	connect func() (rueidis.Client, error),
+	onRetry func(err error, delay time.Duration),
+) (rueidis.Client, error) {
+	type attempt struct {
+		client rueidis.Client
+		err    error
+	}
+	lastErr := errRedisStartupWaitTimeout
+	maxDelay := redisStartupWaitInitialDelay
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, lastErr
+		}
+		done := make(chan attempt, 1)
+		go func() {
+			client, err := connect()
+			done <- attempt{client: client, err: err}
+		}()
+		timer := time.NewTimer(remaining)
+		select {
+		case res := <-done:
+			timer.Stop()
+			if res.err == nil || !isRedisStartupErrorTransient(res.err) {
+				return res.client, res.err
+			}
+			lastErr = res.err
+		case <-timer.C:
+			go func() {
+				if res := <-done; res.client != nil {
+					res.client.Close()
+				}
+			}()
+			return nil, lastErr
+		}
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			return nil, lastErr
+		}
+		// Sleep from a half of maxDelay to the full maxDelay.
+		delay := maxDelay/2 + time.Duration(randSource.Int63n(int64(maxDelay/2)+1))
+		delay = min(delay, remaining)
+		onRetry(lastErr, delay)
+		time.Sleep(delay)
+		maxDelay = min(2*maxDelay, redisStartupWaitMaxDelay)
+	}
+}
+
+// isRedisStartupErrorTransient tells whether an error of a connection attempt
+// may go away while waiting. A network error may: Redis is not up yet. Of the
+// errors Redis replies with only LOADING may, the rest (wrong password, wrong
+// database) come from the configuration.
+func isRedisStartupErrorTransient(err error) bool {
+	if redisErr, ok := rueidis.IsRedisErr(err); ok {
+		return redisErr.IsLoading()
+	}
+	return true
 }
 
 // RedisShardConfig contains Redis connection options.
@@ -353,7 +643,7 @@ type RedisShardConfig struct {
 	// - rediss://[[[user]:password]@]host:port[/db][?option1=value1&optionN=valueN]
 	// - unix://[[[user]:password]@]path[?option1=value1&optionN=valueN]
 	// It's also possible to use Address with redis+sentinel:// scheme to connect to Redis Sentinel:
-	// - redis+sentinel://[[[user]:password]@]host:port?sentinel_master_name=mymaster?addr=host2:port2&addr=host3:port3
+	// - redis+sentinel://[[[user]:password]@]host:port?sentinel_master_name=mymaster&addr=host2:port2&addr=host3:port3
 	// In case of using redis+sentinel://, sentinel_master_name is required and host:port points to Sentinel instance.
 	// It's also possible to connect to Redis Cluster by providing ClusterAddresses instead of Address.
 	// It's also possible to connect to Redis Sentinel by providing SentinelAddresses instead of Address.
@@ -400,6 +690,13 @@ type RedisShardConfig struct {
 	// Redis with this timeout for PING operation to find out stale/broken/blocked connections.
 	// By default, 4 seconds is used.
 	IOTimeout time.Duration
+	// StartupWaitTimeout is how long NewRedisShard keeps trying to connect to
+	// a Redis which is not available yet: not reachable, or still loading its
+	// dataset. It bounds NewRedisShard in total, the replica client included.
+	// Attempts are made with a backoff of up to 5 seconds. An error which
+	// waiting can't fix, like a wrong password, is returned right away.
+	// By default, zero: NewRedisShard makes one attempt to connect.
+	StartupWaitTimeout time.Duration
 
 	// ForceRESP2 if set to true forces using RESP2 protocol for communicating with Redis.
 	// By default, Redis client tries to detect supported Redis protocol automatically
@@ -458,6 +755,9 @@ func (s *RedisShard) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closeCh)
 		s.client.Close()
+		if s.replicaClient != nil {
+			s.replicaClient.Close()
+		}
 	})
 }
 

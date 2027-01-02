@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/centrifugal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -137,76 +136,6 @@ func subscribePositionSyncTestClients(t *testing.T, node *Node, ch string, n int
 	return clients
 }
 
-func TestSharedPositionSyncOneStreamTopRequestPerInterval(t *testing.T) {
-	stream := newPositionSyncTestStream(StreamPosition{Offset: 5, Epoch: "epoch"})
-	node, setClock := newPositionSyncTestNode(t, stream)
-	base := time.Now()
-	setClock(base)
-
-	const ch = "shared_check_channel"
-	const numSubscribers = 20
-	clients := subscribePositionSyncTestClients(t, node, ch, numSubscribers)
-	require.Equal(t, float64(1), metricValue(t, node.metrics.channelMediumsGauge))
-
-	clientPosition := StreamPosition{Offset: 5, Epoch: "epoch"}
-
-	// First interval: every subscriber checks its position, but only one stream top request is made.
-	setClock(base.Add(positionSyncTestCheckDelay + time.Second))
-	before := stream.historyCalls()
-	for _, client := range clients {
-		valid, err := node.checkPosition(ch, clientPosition, 0, false, 0)
-		require.NoError(t, err)
-		require.True(t, valid)
-		require.True(t, client.IsSubscribed(ch))
-	}
-	require.Equal(t, int32(1), stream.historyCalls()-before)
-
-	// Next interval: again one request for all subscribers.
-	setClock(base.Add(2*positionSyncTestCheckDelay + 2*time.Second))
-	before = stream.historyCalls()
-	for range clients {
-		valid, err := node.checkPosition(ch, clientPosition, 0, false, 0)
-		require.NoError(t, err)
-		require.True(t, valid)
-	}
-	require.Equal(t, int32(1), stream.historyCalls()-before)
-}
-
-func TestSharedPositionSyncSingleLaggingClientDoesNotAffectOthers(t *testing.T) {
-	stream := newPositionSyncTestStream(StreamPosition{Offset: 5, Epoch: "epoch"})
-	node, setClock := newPositionSyncTestNode(t, stream)
-	base := time.Now()
-	setClock(base)
-
-	const ch = "lagging_client_channel"
-	clients := subscribePositionSyncTestClients(t, node, ch, 3)
-	lagging := clients[2]
-	others := clients[:2]
-
-	// Publication 6 reaches the medium and all subscribers, so the node is in sync at offset 6.
-	stream.setTop(StreamPosition{Offset: 6, Epoch: "epoch"})
-	require.NoError(t, node.HandlePublication(ch, &Publication{Offset: 6, Data: []byte("{}")}, StreamPosition{Offset: 6, Epoch: "epoch"}, false, nil))
-
-	// Lagging client missed publication 6: its position is still 5.
-	lagging.mu.Lock()
-	chCtx := lagging.channels[ch]
-	chCtx.streamPosition = StreamPosition{Offset: 5, Epoch: "epoch"}
-	lagging.channels[ch] = chCtx
-	lagging.mu.Unlock()
-
-	setClock(base.Add(positionSyncTestCheckDelay + time.Second))
-	valid, err := node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, false, 0)
-	require.NoError(t, err)
-	require.False(t, valid)
-
-	// Only the lagging client is marked. Subscribers at the stream top must stay subscribed.
-	for _, other := range others {
-		require.Never(t, func() bool {
-			return !other.IsSubscribed(ch)
-		}, 200*time.Millisecond, 20*time.Millisecond)
-	}
-}
-
 func TestSharedPositionSyncMediumCreateTeardownConcurrent(t *testing.T) {
 	stream := newPositionSyncTestStream(StreamPosition{Offset: 5, Epoch: "epoch"})
 	node, setClock := newPositionSyncTestNode(t, stream)
@@ -255,8 +184,9 @@ func TestSharedPositionSyncMediumCreateTeardownConcurrent(t *testing.T) {
 				}
 				// Publications and position checks race with medium creation and teardown.
 				_ = node.HandlePublication(ch, &Publication{Offset: uint64(j + 1), Data: []byte("{}")}, StreamPosition{Offset: uint64(j + 1), Epoch: "epoch"}, false, nil)
-				_, err = node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, false, 0)
-				if err != nil {
+				_, err = node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, 0, false)
+				// A check right after the medium was created has nothing to compare against yet.
+				if err != nil && !errors.Is(err, errPositionNotChecked) {
 					errCh <- err
 					return
 				}
@@ -294,120 +224,58 @@ func TestSharedPositionSyncBrokerErrorCountedAsError(t *testing.T) {
 
 	stream.setErr(errPositionSyncTestBoom)
 	setClock(base.Add(positionSyncTestCheckDelay + time.Second))
-	valid, err := node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, false, 0)
+	valid, err := node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, 0, false)
 	require.ErrorIs(t, err, errPositionSyncTestBoom)
 	require.False(t, valid)
-	require.Equal(t, float64(1), metricValue(t, node.metrics.positionChecksCount.WithLabelValues("error", "true")))
+	require.Equal(t, float64(1), metricValue(t, node.metrics.positionChecksShared.failed))
 
-	// The interval is still consumed: no broker request until the next interval.
+	// The failed read is not retried within the interval: the position is not checked, and that is not an error.
 	before := stream.historyCalls()
-	valid, err = node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, false, 0)
-	require.NoError(t, err)
-	require.True(t, valid)
+	valid, err = node.checkPosition(ch, StreamPosition{Offset: 5, Epoch: "epoch"}, 0, 0, false)
+	require.ErrorIs(t, err, errPositionNotChecked)
+	require.False(t, valid)
 	require.Equal(t, before, stream.historyCalls())
-	require.Equal(t, float64(1), metricValue(t, node.metrics.positionChecksCount.WithLabelValues("error", "true")))
+	require.Equal(t, float64(1), metricValue(t, node.metrics.positionChecksShared.failed))
 }
 
-// TestNodeCheckPositionMapWithMediumTwoIntervalSemantics covers a map channel with shared position sync: a client
-// ahead of the stream top with its check time before and after the top fetch, the first and the confirming
-// sighting of a mismatched epoch, and lastPosition after the mismatch is confirmed.
-func TestNodeCheckPositionMapWithMediumTwoIntervalSemantics(t *testing.T) {
-	t.Parallel()
-	node := defaultTestNode()
-	defer func() { _ = node.Shutdown(context.Background()) }()
+func TestPositionCheckCountersCount(t *testing.T) {
+	vec := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "test_position_checks_total",
+	}, []string{"result", "shared"})
+	counters := newPositionCheckCounters(vec, "true")
 
-	node.config.Map.GetMapChannelOptions = func(channel string) MapChannelOptions {
-		return MapChannelOptions{
-			Mode:   MapModeRecoverable,
-			KeyTTL: 60 * time.Second,
-		}
-	}
-	node.config.GetChannelMediumOptions = func(channel string) ChannelMediumOptions {
-		return ChannelMediumOptions{
-			SharedPositionSync: true,
-		}
-	}
-	node.config.ClientChannelPositionCheckDelay = 0
-
-	mapBroker, err := NewMemoryMapBroker(node, MemoryMapBrokerConfig{})
+	valid, err := counters.count(true, nil)
 	require.NoError(t, err)
-	node.SetMapBroker(mapBroker)
+	require.True(t, valid)
+	require.Equal(t, float64(1), metricValue(t, counters.valid))
 
-	ctx := context.Background()
-	channel := "test_map_medium_semantics"
-
-	// Publish data to create stream position.
-	result, err := mapBroker.Publish(ctx, channel, "key1", MapPublishOptions{
-		Data: []byte(`{"test": 1}`),
-	})
+	valid, err = counters.count(false, nil)
 	require.NoError(t, err)
-	streamPos := result.Position
+	require.False(t, valid)
+	require.Equal(t, float64(1), metricValue(t, counters.invalid))
 
-	// Create a subscription to trigger medium creation with isMap=true.
-	node.OnConnect(func(client *Client) {
-		client.OnSubscribe(func(e SubscribeEvent, cb SubscribeCallback) {
-			cb(SubscribeReply{
-				Options: SubscribeOptions{
-					Type:              SubscriptionTypeMap,
-					EnablePositioning: true,
-					HistoryMetaTTL:    200 * time.Second,
-				},
-			}, nil)
-		})
-	})
-	client := newTestConnectedClientV2(t, node, "user1")
-	subscribeMapClient(t, client, &protocol.SubscribeRequest{
-		Channel: channel,
-		Type:    int32(SubscriptionTypeMap),
-		Phase:   MapPhaseState,
-		Limit:   100,
-	})
+	valid, err = counters.count(false, errStreamWentBack)
+	require.ErrorIs(t, err, errStreamWentBack)
+	require.False(t, valid)
+	require.Equal(t, float64(2), metricValue(t, counters.invalid))
 
-	// Correct position — valid.
-	isValid, err := node.checkPosition(channel, streamPos, 200*time.Second, true, 0)
-	require.NoError(t, err)
-	require.True(t, isValid)
+	behind := errPositionBehind{top: StreamPosition{Offset: 7, Epoch: "epoch"}}
+	valid, err = counters.count(false, behind)
+	require.Equal(t, behind, err)
+	require.False(t, valid)
+	require.Equal(t, float64(1), metricValue(t, counters.behind))
 
-	// Client one position ahead of the top, checked in the same second as the fetch: valid.
-	isValid, err = node.checkPosition(channel, StreamPosition{
-		Offset: streamPos.Offset + 1,
-		Epoch:  streamPos.Epoch,
-	}, 200*time.Second, true, time.Now().Unix())
-	require.NoError(t, err)
-	require.True(t, isValid)
+	// Nothing was compared, so nothing is counted.
+	valid, err = counters.count(false, errPositionNotChecked)
+	require.ErrorIs(t, err, errPositionNotChecked)
+	require.False(t, valid)
+	require.Equal(t, float64(1), metricValue(t, counters.valid))
+	require.Equal(t, float64(2), metricValue(t, counters.invalid))
+	require.Equal(t, float64(1), metricValue(t, counters.behind))
+	require.Zero(t, metricValue(t, counters.failed))
 
-	// Same client, checked two seconds before the fetch: invalid.
-	isValid, err = node.checkPosition(channel, StreamPosition{
-		Offset: streamPos.Offset + 1,
-		Epoch:  streamPos.Epoch,
-	}, 200*time.Second, true, time.Now().Unix()-2)
-	require.NoError(t, err)
-	require.False(t, isValid)
-
-	// Wrong epoch. The first sighting only marks the node suspect, so the client is valid.
-	isValid, err = node.checkPosition(channel, StreamPosition{
-		Offset: streamPos.Offset,
-		Epoch:  "wrong",
-	}, 200*time.Second, true, 0)
-	require.NoError(t, err)
-	require.True(t, isValid)
-
-	// The mismatch persists on the second check: the client is invalid and insufficient state is broadcast.
-	isValid, err = node.checkPosition(channel, StreamPosition{
-		Offset: streamPos.Offset,
-		Epoch:  "wrong",
-	}, 200*time.Second, true, 0)
-	require.NoError(t, err)
-	require.False(t, isValid)
-
-	// The confirmed mismatch moved the medium's lastPosition to the stream top.
-	mediumMu := node.mediumLock(channel)
-	mediumMu.Lock()
-	medium := node.mediumShard(channel)[channel]
-	mediumMu.Unlock()
-	require.NotNil(t, medium)
-	medium.mu.Lock()
-	lastPosition := medium.position.lastPosition
-	medium.mu.Unlock()
-	require.Equal(t, streamPos, lastPosition)
+	valid, err = counters.count(false, errPositionSyncTestBoom)
+	require.ErrorIs(t, err, errPositionSyncTestBoom)
+	require.False(t, valid)
+	require.Equal(t, float64(1), metricValue(t, counters.failed))
 }

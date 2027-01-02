@@ -64,11 +64,12 @@ func NewMemoryBroker(n *Node, _ MemoryBrokerConfig) (*MemoryBroker, error) {
 		closeCh:     closeCh,
 		resultCache: make(map[string]resultCacheEntry),
 	}
+	b.historyHub.setInitialMetaTTL(n.config.HistoryMetaTTLInitial)
 	return b, nil
 }
 
-// RegisterBrokerEventHandler runs memory broker.
-func (b *MemoryBroker) RegisterBrokerEventHandler(h BrokerEventHandler) error {
+// RegisterEventHandler runs memory broker.
+func (b *MemoryBroker) RegisterEventHandler(h BrokerEventHandler) error {
 	b.eventHandler = h
 	go b.expireResultCache()
 	b.historyHub.runCleanups()
@@ -89,7 +90,7 @@ func (b *MemoryBroker) pubLock(ch string) *sync.Mutex {
 
 // Publish adds message into history hub and calls node method to handle message.
 // We don't have any PUB/SUB here as MemoryBroker is single node only.
-func (b *MemoryBroker) Publish(ch string, data []byte, opts PublishOptions) (PublishResult, error) {
+func (b *MemoryBroker) Publish(ctx context.Context, ch string, data []byte, opts PublishOptions) (PublishResult, error) {
 	mu := b.pubLock(ch)
 	mu.Lock()
 	defer mu.Unlock()
@@ -148,10 +149,17 @@ func (b *MemoryBroker) Publish(ch string, data []byte, opts PublishOptions) (Pub
 	return PublishResult{StreamPosition: streamPosition}, b.eventHandler.HandlePublication(ch, pub, StreamPosition{}, opts.UseDelta, prevPub)
 }
 
+// memoryResultCacheKey joins channel and idempotency key with a NUL byte (the separator
+// MemoryMapBroker uses for its result expiry keys), so that pairs such as ("a", "b_c") and
+// ("a_b", "c") do not share a key.
+func memoryResultCacheKey(ch string, key string) string {
+	return ch + "\x00" + key
+}
+
 func (b *MemoryBroker) getResultFromCache(ch string, key string) (StreamPosition, bool) {
 	b.resultCacheMu.RLock()
 	defer b.resultCacheMu.RUnlock()
-	res, ok := b.resultCache[ch+"_"+key]
+	res, ok := b.resultCache[memoryResultCacheKey(ch, key)]
 	if !ok || res.ExpireAt <= time.Now().UnixMilli() {
 		return StreamPosition{}, false
 	}
@@ -161,7 +169,7 @@ func (b *MemoryBroker) getResultFromCache(ch string, key string) (StreamPosition
 func (b *MemoryBroker) saveResultToCache(ch string, key string, sp StreamPosition, resultExpireSeconds int64) {
 	b.resultCacheMu.Lock()
 	defer b.resultCacheMu.Unlock()
-	cacheKey := ch + "_" + key
+	cacheKey := memoryResultCacheKey(ch, key)
 	expireAt := time.Now().UnixMilli() + resultExpireSeconds*1000
 	b.resultCache[cacheKey] = resultCacheEntry{Position: sp, ExpireAt: expireAt}
 	heap.Push(&b.resultExpireQueue, &priority.Item{Value: cacheKey, Priority: expireAt})
@@ -219,16 +227,6 @@ func (b *MemoryBroker) expireResultCache() {
 	}
 }
 
-// PublishJoin - see Broker interface description.
-func (b *MemoryBroker) PublishJoin(ch string, info *ClientInfo) error {
-	return b.eventHandler.HandleJoin(ch, info)
-}
-
-// PublishLeave - see Broker interface description.
-func (b *MemoryBroker) PublishLeave(ch string, info *ClientInfo) error {
-	return b.eventHandler.HandleLeave(ch, info)
-}
-
 // Subscribe is noop here.
 func (b *MemoryBroker) Subscribe(_ ...string) error {
 	return nil
@@ -240,12 +238,12 @@ func (b *MemoryBroker) Unsubscribe(_ ...string) error {
 }
 
 // History - see Broker interface description.
-func (b *MemoryBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *MemoryBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	return b.historyHub.get(ch, opts)
 }
 
 // RemoveHistory - see Broker interface description.
-func (b *MemoryBroker) RemoveHistory(ch string) error {
+func (b *MemoryBroker) RemoveHistory(ctx context.Context, ch string) error {
 	return b.historyHub.remove(ch)
 }
 
@@ -269,6 +267,8 @@ type historyShard struct {
 	expireQueue     priority.Queue
 	expires         map[string]int64
 	historyMetaTTL  time.Duration
+	// initialMetaTTL is Config.HistoryMetaTTLInitial (0: off).
+	initialMetaTTL  time.Duration
 	nextRemoveCheck int64
 	removeQueue     priority.Queue
 	removes         map[string]int64
@@ -287,6 +287,14 @@ func newHistoryHub(historyMetaTTL time.Duration, closeCh chan struct{}) *history
 		}
 	}
 	return h
+}
+
+// setInitialMetaTTL sets the TTL of streams without publications, see
+// Config.HistoryMetaTTLInitial.
+func (h *historyHub) setInitialMetaTTL(ttl time.Duration) {
+	for _, s := range h.shards {
+		s.initialMetaTTL = ttl
+	}
 }
 
 func (h *historyHub) shard(ch string) *historyShard {
@@ -494,7 +502,17 @@ func (h *historyShard) getLocked(ch string, opts HistoryOptions) ([]*Publication
 		historyMetaTTL = h.historyMetaTTL
 	}
 
-	if historyMetaTTL > 0 {
+	initial := initialMetaTTLFor(opts.MetaTTLInitial, h.initialMetaTTL)
+
+	if initial > 0 {
+		// A stream without publications gets the initial TTL, kept alive by
+		// the reads of position checks; the first publication sets the usual
+		// one.
+		if s, ok := h.streams[ch]; !ok || s.Top() == 0 {
+			historyMetaTTL = emptyMetaTTL(historyMetaTTL, initial)
+		}
+		scheduleRemove(&h.removeQueue, h.removes, &h.nextRemoveCheck, ch, time.Now().Unix()+int64(historyMetaTTL.Seconds()))
+	} else if historyMetaTTL > 0 {
 		removeAt := time.Now().Unix() + int64(historyMetaTTL.Seconds())
 		if _, ok := h.removes[ch]; !ok {
 			heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
@@ -538,6 +556,10 @@ func (h *historyShard) getLocked(ch string, opts HistoryOptions) ([]*Publication
 
 	streamOffset := since.Offset + 1
 	if filter.Reverse {
+		if since.Offset == 0 {
+			// Nothing is before the first offset.
+			return nil, streamPosition, nil
+		}
 		streamOffset = since.Offset - 1
 	}
 

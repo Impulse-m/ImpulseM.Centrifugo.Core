@@ -355,7 +355,7 @@ func TestDeferDisconnectExpiryClosesAtOnce(t *testing.T) {
 	ctx, cancelFn := context.WithCancel(context.Background())
 	transport := newTestTransport(cancelFn)
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "42", ExpireAt: time.Now().Unix() + 60})
-	client, err := newClient(newCtx, node, transport)
+	client, err := newClient(t, newCtx, node, transport)
 	require.NoError(t, err)
 	connectClientV2(t, client)
 

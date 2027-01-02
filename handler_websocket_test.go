@@ -1310,20 +1310,20 @@ func dialCompressed(t *testing.T, config WebsocketConfig) *websocket.Conn {
 	t.Helper()
 	n, _ := New(Config{})
 	require.NoError(t, n.Run())
-	t.Cleanup(func() { _ = n.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = n.Shutdown(context.Background()) })
 
 	config.CheckOrigin = func(r *http.Request) bool { return true }
 	mux := http.NewServeMux()
 	mux.Handle("/connection/websocket", NewWebsocketHandler(n, config))
 	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+	addCleanup(t, server.Close)
 
 	dialer := &websocket.Dialer{EnableCompression: true}
 	url := "ws" + server.URL[4:]
 	conn, resp, _, err := dialer.Dial(url+"/connection/websocket", nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	t.Cleanup(func() { _ = conn.Close() })
+	addCleanup(t, func() { _ = resp.Body.Close() })
+	addCleanup(t, func() { _ = conn.Close() })
 	require.NoError(t, conn.SetCompressionLevel(9))
 	return conn
 }
@@ -1489,8 +1489,8 @@ func newOffReadLoopServer(t *testing.T, offReadLoop bool, writeWithTimer bool) (
 		ProcessCommandsOffReadLoop: offReadLoop,
 	}))
 	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = n.Shutdown(context.Background()) })
+	addCleanup(t, server.Close)
+	addCleanup(t, func() { _ = n.Shutdown(context.Background()) })
 	return n, "ws" + server.URL[4:]
 }
 
@@ -2655,14 +2655,14 @@ func newPingTestServer(t *testing.T) string {
 	t.Helper()
 	n, _ := New(Config{})
 	require.NoError(t, n.Run())
-	t.Cleanup(func() { _ = n.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = n.Shutdown(context.Background()) })
 	n.OnConnecting(func(context.Context, ConnectEvent) (ConnectReply, error) {
 		return ConnectReply{Credentials: &Credentials{UserID: "u"}}, nil
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/connection/websocket", NewWebsocketHandler(n, WebsocketConfig{}))
 	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+	addCleanup(t, server.Close)
 	return "ws" + server.URL[4:] + "/connection/websocket"
 }
 
@@ -2706,6 +2706,8 @@ func TestWebsocketHandlerPingFloodClosed(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close(); _ = conn.Close() }()
 
+	pongs := make(chan struct{}, 1)
+	conn.SetPongHandler(func([]byte) error { pongs <- struct{}{}; return nil })
 	closeErr := make(chan error, 1)
 	go func() {
 		for {
@@ -2715,17 +2717,21 @@ func TestWebsocketHandlerPingFloodClosed(t *testing.T) {
 			}
 		}
 	}()
+	// Each ping waits for its pong, so the server has read every ping when it
+	// closes: closing with unread pings would reset the connection on Linux and
+	// could drop the close frame.
 	for i := 0; i < 100; i++ {
-		if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
-			break
+		require.NoError(t, conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)))
+		select {
+		case <-pongs:
+		case err := <-closeErr:
+			require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "got %v", err)
+			return
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "ping not answered")
 		}
 	}
-	select {
-	case err := <-closeErr:
-		require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "got %v", err)
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "ping flood not closed")
-	}
+	require.Fail(t, "ping flood not closed")
 }
 
 // newDrainTestServer returns the websocket URL of a server whose connect is
@@ -2734,7 +2740,7 @@ func newDrainTestServer(t *testing.T, connectErr error) (string, chan chan struc
 	t.Helper()
 	n, _ := New(Config{})
 	require.NoError(t, n.Run())
-	t.Cleanup(func() { _ = n.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = n.Shutdown(context.Background()) })
 	graceChs := make(chan chan struct{}, 1)
 	n.OnConnecting(func(ctx context.Context, event ConnectEvent) (ConnectReply, error) {
 		graceChs <- event.Transport.(*websocketTransport).graceCh
@@ -2743,7 +2749,7 @@ func newDrainTestServer(t *testing.T, connectErr error) (string, chan chan struc
 	mux := http.NewServeMux()
 	mux.Handle("/connection/websocket", NewWebsocketHandler(n, WebsocketConfig{}))
 	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+	addCleanup(t, server.Close)
 	return "ws" + server.URL[4:] + "/connection/websocket", graceChs
 }
 
@@ -2751,7 +2757,7 @@ func dialDrainTest(t *testing.T, url string) *websocket.Conn {
 	t.Helper()
 	conn, resp, _, err := (&websocket.Dialer{}).Dial(url, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = resp.Body.Close(); _ = conn.Close() })
+	addCleanup(t, func() { _ = resp.Body.Close(); _ = conn.Close() })
 	cmdBytes, _ := json.Marshal(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{}})
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, cmdBytes))
 	return conn

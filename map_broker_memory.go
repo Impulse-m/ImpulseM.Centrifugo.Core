@@ -4,12 +4,14 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/centrifugal/centrifuge/internal/epoch"
 	"github.com/centrifugal/centrifuge/internal/memstream"
 	"github.com/centrifugal/centrifuge/internal/priority"
 )
@@ -51,7 +53,13 @@ func NewMemoryMapBroker(n *Node, _ MemoryMapBrokerConfig) (*MemoryMapBroker, err
 	}
 	closeCh := make(chan struct{})
 	mapHub := newMapHub(n, pubLocks, closeCh)
-	mapHub.setChannelOptionsResolver(n.config.Map.GetMapChannelOptions)
+	mapHub.setChannelOptionsResolver(func(channel string) MapChannelOptions {
+		// The options publications use.
+		if resolver := n.config.Map.GetMapChannelOptions; resolver != nil {
+			return resolver(channel)
+		}
+		return MapChannelOptions{}
+	})
 	e := &MemoryMapBroker{
 		node:        n,
 		mapHub:      mapHub,
@@ -191,6 +199,9 @@ func (e *MemoryMapBroker) Remove(ctx context.Context, ch string, key string, opt
 	if chOpts.Mode.IsEphemeral() {
 		if opts.ExpectedPosition != nil {
 			return MapUpdateResult{}, errors.New("CAS (ExpectedPosition) requires recoverable or persistent mode")
+		}
+		if opts.Version > 0 {
+			return MapUpdateResult{}, errors.New("version-based dedup requires recoverable or persistent mode")
 		}
 	}
 
@@ -372,7 +383,12 @@ type mapHub struct {
 	nextRemoveCheck int64
 	removeQueue     priority.Queue
 	removes         map[string]int64
-	closeCh         chan struct{}
+	// initialMetaTTL is Config.HistoryMetaTTLInitial (0: off).
+	initialMetaTTL time.Duration
+	// ephemeralEpoch is the epoch of all ephemeral channels: they have no stream,
+	// and are dropped with their last key.
+	ephemeralEpoch string
+	closeCh        chan struct{}
 	// Key TTL tracking
 	nextKeyExpireCheck     int64
 	keyExpireQueue         priority.Queue                         // priority queue of {ch:key, expireAt}
@@ -393,6 +409,108 @@ type mapChannel struct {
 	sortedKeysDirty bool             // true if sortedKeys needs rebuilding
 	lastSortOrdered bool             // tracks whether last sort used ordered or unordered
 	lastSortAsc     bool             // tracks last sort direction for ordered state
+
+	removedVersions map[string]removedVersion // versions of removed keys, see MapRemoveOptions.Version
+	removedOrder    []removedKey              // in the order they expire
+}
+
+// changedTags returns Publication.PrevTags for a publication with tags which
+// replaces, or removes, an entry with prev.
+func changedTags(prev, tags map[string]string) map[string]string {
+	if maps.Equal(prev, tags) {
+		return nil
+	}
+	if prev == nil {
+		return map[string]string{}
+	}
+	return prev
+}
+
+// removedVersion is the version a key was removed with.
+type removedVersion struct {
+	version  uint64
+	epoch    string
+	expireAt int64 // UnixMilli.
+}
+
+func newMapChannel(chOpts MapChannelOptions) *mapChannel {
+	channel := &mapChannel{
+		state:   make(map[string]*stateEntry),
+		ordered: chOpts.ordered,
+		scores:  make(map[string]int64),
+	}
+	if chOpts.Mode.HasStream() {
+		channel.stream = memstream.New()
+	}
+	return channel
+}
+
+// ensureStream makes the stream of a channel which was ephemeral before.
+func (c *mapChannel) ensureStream() {
+	if c.stream == nil {
+		c.stream = memstream.New()
+	}
+}
+
+// freeEphemeral drops an ephemeral channel (without a stream) without keys: there
+// is no meta TTL to drop it later. Lock must be held.
+func (h *mapHub) freeEphemeral(ch string) {
+	if channel, ok := h.channels[ch]; ok && channel.stream == nil && len(channel.state) == 0 {
+		delete(h.channels, ch)
+	}
+}
+
+// anyKeyExpireAt returns when one of the keys with a TTL expires, 0 without such keys.
+func (c *mapChannel) anyKeyExpireAt() int64 {
+	if c == nil {
+		return 0
+	}
+	for _, entry := range c.state {
+		if entry.ExpireAt > 0 {
+			return entry.ExpireAt
+		}
+	}
+	return 0
+}
+
+// keyVersion returns the version of the key, or the one it was removed with.
+func (c *mapChannel) keyVersion(key string) (uint64, string) {
+	if entry, ok := c.state[key]; ok {
+		return entry.Version, entry.VersionEpoch
+	}
+	if removed, ok := c.removedVersions[key]; ok && removed.expireAt > time.Now().UnixMilli() {
+		return removed.version, removed.epoch
+	}
+	return 0, ""
+}
+
+// rememberRemovedVersion keeps the version a key is removed with for
+// removedVersionTTL, and forgets the expired ones.
+func (c *mapChannel) rememberRemovedVersion(key string, version uint64, epoch string) {
+	now := time.Now().UnixMilli()
+	n := 0
+	for _, old := range c.removedOrder {
+		if old.expireAt > now {
+			break
+		}
+		if removed, ok := c.removedVersions[old.key]; ok && removed.expireAt <= now {
+			delete(c.removedVersions, old.key)
+		}
+		n++
+	}
+	c.removedOrder = c.removedOrder[n:]
+	if c.removedVersions == nil {
+		c.removedVersions = make(map[string]removedVersion)
+	}
+	expireAt := now + removedVersionTTL.Milliseconds()
+	c.removedVersions[key] = removedVersion{version: version, epoch: epoch, expireAt: expireAt}
+	c.removedOrder = append(c.removedOrder, removedKey{key: key, expireAt: expireAt})
+}
+
+// removedKey is an item of mapChannel.removedOrder.
+type removedKey struct {
+	key      string
+	expireAt int64
 }
 
 type stateEntry struct {
@@ -417,6 +535,8 @@ func newMapHub(node *Node, pubLocks map[int]*sync.Mutex, closeCh chan struct{}) 
 		keyExpireQueue: priority.MakeQueue(),
 		keyExpires:     make(map[string]int64),
 		pubLocks:       pubLocks,
+		initialMetaTTL: node.config.HistoryMetaTTLInitial,
+		ephemeralEpoch: epoch.Generate(),
 	}
 }
 
@@ -514,6 +634,13 @@ func (h *mapHub) removeChannels() {
 				continue
 			}
 			if exp <= expireAt {
+				if keyExpireAt := h.channels[ch].anyKeyExpireAt(); keyExpireAt > 0 {
+					// The removals of the keys are not published yet, see expireKeys.
+					removeAt := max(keyExpireAt, time.Now().UnixMilli()) + 1000
+					h.removes[ch] = removeAt
+					heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
+					continue
+				}
 				delete(h.removes, ch)
 				delete(h.channels, ch)
 			} else {
@@ -698,7 +825,7 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 			Time:    time.Now().UnixMilli(),
 			Tags:    event.tags,
 		}
-		var streamPos StreamPosition
+		streamPos := StreamPosition{Epoch: h.ephemeralEpoch}
 		var dispatch bool
 
 		h.Lock()
@@ -724,6 +851,7 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 						streamPos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 					}
 				}
+				h.freeEphemeral(event.channel)
 				dispatch = eventHandler != nil
 			} else if exists && entry.ExpireAt > now {
 				// Entry was refreshed between Phase 1 and Phase 2 — re-queue.
@@ -786,13 +914,14 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 
 	channel, ok := h.channels[ch]
 	if !ok {
-		channel = &mapChannel{
-			stream:  memstream.New(),
-			state:   make(map[string]*stateEntry),
-			ordered: chOpts.ordered,
-			scores:  make(map[string]int64),
-		}
+		channel = newMapChannel(chOpts)
 		h.channels[ch] = channel
+		if !chOpts.Mode.HasStream() {
+			// The publication may be suppressed below.
+			defer h.freeEphemeral(ch)
+		} else {
+			h.touchNewMeta(ch, chOpts)
+		}
 	} else if chOpts.ordered && !channel.ordered {
 		channel.ordered = true
 		channel.sortedKeysDirty = true
@@ -803,15 +932,13 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 	// (KeyMode, CAS) report meaningful intent failures last.
 	// Version is gated by HasStream — streamless channels skip dedup.
 	if chOpts.Mode.HasStream() && key != "" && opts.Version > 0 {
-		if existing, ok := channel.state[key]; ok {
-			if (opts.VersionEpoch == "" || opts.VersionEpoch == existing.VersionEpoch) &&
-				opts.Version <= existing.Version {
-				var pos StreamPosition
-				if channel.stream != nil {
-					pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
-				}
-				return pos, nil, SuppressReasonVersion, nil
+		version, versionEpoch := channel.keyVersion(key)
+		if (opts.VersionEpoch == "" || opts.VersionEpoch == versionEpoch) && opts.Version <= version {
+			pos := StreamPosition{Epoch: h.ephemeralEpoch}
+			if channel.stream != nil {
+				pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 			}
+			return pos, nil, SuppressReasonVersion, nil
 		}
 	}
 
@@ -845,7 +972,7 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 					}
 				}
 			}
-			var pos StreamPosition
+			pos := StreamPosition{Epoch: h.ephemeralEpoch}
 			if channel.stream != nil {
 				pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 			}
@@ -853,7 +980,7 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 		}
 		if opts.KeyMode == KeyModeIfExists && !keyExists {
 			// KeyModeIfExists but key doesn't exist - skip
-			var pos StreamPosition
+			pos := StreamPosition{Epoch: h.ephemeralEpoch}
 			if channel.stream != nil {
 				pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 			}
@@ -864,7 +991,7 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 	// CAS check: verify expected position (offset + epoch)
 	if key != "" && opts.ExpectedPosition != nil {
 		existing, exists := channel.state[key]
-		var pos StreamPosition
+		pos := StreamPosition{Epoch: h.ephemeralEpoch}
 		if channel.stream != nil {
 			pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 		}
@@ -881,7 +1008,11 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 		}
 	}
 
-	var streamPosition StreamPosition
+	if existing, ok := channel.state[key]; ok && key != "" {
+		streamPub.PrevTags = changedTags(existing.Publication.Tags, opts.Tags)
+	}
+
+	streamPosition := StreamPosition{Epoch: h.ephemeralEpoch}
 
 	// Handle stream
 	if chOpts.Mode.HasStream() {
@@ -903,8 +1034,13 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 			if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
 				h.nextRemoveCheck = removeAt
 			}
+		} else {
+			// A permanent map which was short-lived while empty, or had a meta TTL
+			// before, is permanent again.
+			delete(h.removes, ch)
 		}
 
+		channel.ensureStream()
 		offset, _ := channel.stream.Add(streamPub, chOpts.StreamSize, 0, "")
 		streamPub.Offset = offset // Set offset on publication for delivery
 		streamPosition = StreamPosition{
@@ -936,11 +1072,9 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 		version := opts.Version
 		versionEpoch := opts.VersionEpoch
 		if version == 0 {
-			if existing, ok := channel.state[key]; ok {
-				version = existing.Version
-				versionEpoch = existing.VersionEpoch
-			}
+			version, versionEpoch = channel.keyVersion(key)
 		}
+		delete(channel.removedVersions, key)
 		statePub.Offset = streamPosition.Offset
 		entry := &stateEntry{
 			Key:          key,
@@ -982,11 +1116,43 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 	return streamPosition, prevPub, SuppressReasonNone, nil
 }
 
+// touchNewMeta sets the life of a channel just created by an operation which may be
+// suppressed: it must not stay forever then.
+func (h *mapHub) touchNewMeta(ch string, chOpts MapChannelOptions) {
+	if initial := h.initialFor(chOpts); initial > 0 {
+		h.updateReadMetaTTL(ch, chOpts.MetaTTL, initial)
+	} else {
+		h.touchMeta(ch, chOpts)
+	}
+}
+
+// touchMeta extends the life of the channel by its meta TTL.
+func (h *mapHub) touchMeta(ch string, chOpts MapChannelOptions) {
+	if chOpts.MetaTTL <= 0 {
+		return
+	}
+	removeAt := time.Now().UnixMilli() + chOpts.MetaTTL.Milliseconds()
+	if _, ok := h.removes[ch]; !ok {
+		heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
+	}
+	h.removes[ch] = removeAt
+	if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
+		h.nextRemoveCheck = removeAt
+	}
+}
+
 func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts MapRemoveOptions) (StreamPosition, *Publication, SuppressReason, error) {
 	h.Lock()
 	defer h.Unlock()
 
 	channel, ok := h.channels[ch]
+	if !ok && opts.Version > 0 && opts.ExpectedPosition == nil {
+		// The removal may come before the publish it is newer than.
+		channel = newMapChannel(chOpts)
+		h.channels[ch] = channel
+		h.touchNewMeta(ch, chOpts)
+		ok = true
+	}
 	if !ok {
 		// Channel doesn't exist. When CAS is requested, the caller's
 		// ExpectedPosition cannot match (no meta yet) — mirror the Redis
@@ -1002,6 +1168,18 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 	var removeTags map[string]string
 	entry, keyExists := channel.state[key]
 
+	if opts.Version > 0 {
+		version, versionEpoch := channel.keyVersion(key)
+		if (opts.VersionEpoch == "" || opts.VersionEpoch == versionEpoch) && opts.Version < version {
+			// The entry, or its removal, is newer.
+			pos := StreamPosition{Epoch: h.ephemeralEpoch}
+			if channel.stream != nil {
+				pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
+			}
+			return pos, nil, SuppressReasonVersion, nil
+		}
+	}
+
 	// CAS check runs BEFORE the missing-key short-circuit so we mirror the
 	// Redis broker's Lua behavior (map_broker_add.lua: is_leave=1 with
 	// expected_offset set and the key missing returns "position_mismatch").
@@ -1009,7 +1187,7 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 	// the signal to refetch state and retry; returning KeyNotFound here
 	// would break that flow across brokers.
 	if opts.ExpectedPosition != nil {
-		var pos StreamPosition
+		pos := StreamPosition{Epoch: h.ephemeralEpoch}
 		if channel.stream != nil {
 			pos = StreamPosition{Offset: channel.stream.Top(), Epoch: channel.stream.Epoch()}
 		}
@@ -1022,11 +1200,19 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 		}
 	}
 
+	if opts.Version > 0 {
+		channel.rememberRemovedVersion(key, opts.Version, opts.VersionEpoch)
+	}
+
 	if !keyExists {
 		// Key doesn't exist, nothing to remove. No CAS was requested, so
 		// surface KeyNotFound — same as Redis's path when expected_offset
 		// is unset and the key is missing.
-		var streamPosition StreamPosition
+		if opts.Version > 0 {
+			// The version is valid as long as the epoch.
+			h.touchMeta(ch, chOpts)
+		}
+		streamPosition := StreamPosition{Epoch: h.ephemeralEpoch}
 		if channel.stream != nil {
 			streamPosition = StreamPosition{
 				Offset: channel.stream.Top(),
@@ -1060,9 +1246,11 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 		Removed: true,
 		Time:    time.Now().UnixMilli(),
 		Tags:    removeTags,
+
+		PrevTags: changedTags(entry.Publication.Tags, removeTags),
 	}
 
-	var streamPosition StreamPosition
+	streamPosition := StreamPosition{Epoch: h.ephemeralEpoch}
 
 	// Add to stream if converging mode
 	if chOpts.Mode.HasStream() {
@@ -1085,8 +1273,13 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 			if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
 				h.nextRemoveCheck = removeAt
 			}
+		} else {
+			// A permanent map which was short-lived while empty, or had a meta TTL
+			// before, is permanent again.
+			delete(h.removes, ch)
 		}
 
+		channel.ensureStream()
 		offset, _ := channel.stream.Add(removePub, chOpts.StreamSize, 0, "")
 		removePub.Offset = offset
 		streamPosition = StreamPosition{
@@ -1099,6 +1292,7 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 			Epoch:  channel.stream.Epoch(),
 		}
 	}
+	h.freeEphemeral(ch)
 
 	return streamPosition, removePub, SuppressReasonNone, nil
 }
@@ -1126,15 +1320,25 @@ func (h *mapHub) clear(ch string) {
 
 func (h *mapHub) getStream(ch string, opts MapReadStreamOptions) (MapStreamResult, error) {
 	// Resolve MetaTTL from channel config.
-	var metaTTL time.Duration
+	var metaTTL, initial time.Duration
 	if h.channelOptionsResolver != nil {
 		chOpts, err := ResolveAndValidateMapChannelOptions(h.channelOptionsResolver, ch)
 		if err == nil {
+			if chOpts.Mode.IsEphemeral() {
+				return MapStreamResult{Position: StreamPosition{Epoch: h.ephemeralEpoch}}, nil
+			}
 			metaTTL = chOpts.MetaTTL
+			if chOpts.Mode.HasStream() {
+				initial = h.initialFor(chOpts)
+			}
 		}
 	}
 
-	if metaTTL > 0 {
+	if initial > 0 {
+		h.Lock()
+		h.updateReadMetaTTL(ch, metaTTL, initial)
+		h.Unlock()
+	} else if metaTTL > 0 {
 		h.Lock()
 		h.updateMetaTTL(ch, metaTTL)
 		h.Unlock()
@@ -1219,6 +1423,11 @@ func (h *mapHub) getStream(ch string, opts MapReadStreamOptions) (MapStreamResul
 
 	streamOffset := since.Offset + 1
 	if filter.Reverse {
+		if since.Offset == 0 {
+			// Nothing is before the first offset.
+			h.RUnlock()
+			return MapStreamResult{Position: streamPosition}, nil
+		}
 		streamOffset = since.Offset - 1
 	}
 
@@ -1238,14 +1447,24 @@ func (h *mapHub) getStream(ch string, opts MapReadStreamOptions) (MapStreamResul
 
 func (h *mapHub) getState(ch string, opts MapReadStateOptions) (MapStateResult, error) {
 	// Resolve MetaTTL from channel config.
-	var metaTTL time.Duration
+	var metaTTL, initial time.Duration
+	var ephemeral, hasStream bool
 	if h.channelOptionsResolver != nil {
 		chOpts, err := ResolveAndValidateMapChannelOptions(h.channelOptionsResolver, ch)
 		if err == nil {
+			ephemeral = chOpts.Mode.IsEphemeral()
+			hasStream = chOpts.Mode.HasStream()
 			metaTTL = chOpts.MetaTTL
+			if hasStream {
+				initial = h.initialFor(chOpts)
+			}
 		}
 	}
-	if metaTTL > 0 {
+	if initial > 0 {
+		h.Lock()
+		h.updateReadMetaTTL(ch, metaTTL, initial)
+		h.Unlock()
+	} else if metaTTL > 0 {
 		h.Lock()
 		h.updateMetaTTL(ch, metaTTL)
 		h.Unlock()
@@ -1255,6 +1474,20 @@ func (h *mapHub) getState(ch string, opts MapReadStateOptions) (MapStateResult, 
 	// to create stream position (establishing the epoch for consistency).
 	h.RLock()
 	channel, ok := h.channels[ch]
+	if ok && hasStream && channel.stream == nil {
+		// The channel was ephemeral before: the state is returned with the epoch of
+		// its stream, or the read of the stream which follows doesn't match it.
+		h.RUnlock()
+		h.Lock()
+		h.createStreamPosition(ch)
+		h.Unlock()
+		h.RLock()
+		channel, ok = h.channels[ch]
+	}
+	if !ok && ephemeral {
+		h.RUnlock()
+		return MapStateResult{Position: StreamPosition{Epoch: h.ephemeralEpoch}}, nil
+	}
 	if !ok {
 		h.RUnlock()
 		// Channel not found — need write lock to create stream position.
@@ -1290,7 +1523,7 @@ func (h *mapHub) getState(ch string, opts MapReadStateOptions) (MapStateResult, 
 	defer channel.mu.Unlock()
 	defer h.RUnlock()
 
-	var streamPosition StreamPosition
+	streamPosition := StreamPosition{Epoch: h.ephemeralEpoch}
 	if channel.stream != nil {
 		streamPosition = StreamPosition{
 			Offset: channel.stream.Top(),
@@ -1454,6 +1687,24 @@ func (h *mapHub) createStreamPosition(ch string) StreamPosition {
 	return StreamPosition{
 		Offset: channel.stream.Top(),
 		Epoch:  channel.stream.Epoch(),
+	}
+}
+
+// initialFor is the initial TTL of a map channel, see initialMetaTTLFor.
+// Zero: off.
+func (h *mapHub) initialFor(chOpts MapChannelOptions) time.Duration {
+	return initialMetaTTLFor(chOpts.MetaTTLInitial, h.initialMetaTTL)
+}
+
+// updateReadMetaTTL extends the meta of a map with a stream on a read, with an
+// initial TTL set: a map without publications gets it, kept alive by the reads
+// of position checks. Lock must be held.
+func (h *mapHub) updateReadMetaTTL(ch string, metaTTL, initial time.Duration) {
+	if channel, ok := h.channels[ch]; !ok || channel.stream == nil || channel.stream.Top() == 0 {
+		metaTTL = emptyMetaTTL(metaTTL, initial)
+	}
+	if metaTTL > 0 {
+		scheduleRemove(&h.removeQueue, h.removes, &h.nextRemoveCheck, ch, time.Now().UnixMilli()+metaTTL.Milliseconds())
 	}
 }
 

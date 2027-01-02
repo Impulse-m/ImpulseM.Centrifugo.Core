@@ -5,14 +5,17 @@ their upstream text.
 
 ## Shared position sync
 
-A large channel pays one full fan-out per publication and per insufficient state marker, under the broadcast lock of the
-channel. The channel medium queue, which would move that work off the lock, is set only inside the package
-(`ChannelMediumOptions.enableQueue`), so a consumer cannot enable it yet.
+The implementation is the one of upstream (channel_medium.go, position_recheck.go): one read of the stream top per
+interval for the channel, and every subscriber compared with it. A large channel pays one full fan-out per publication
+and per insufficient state marker, under the broadcast lock of the channel.
 
 ## Client channel position check
 
 Without SharedPositionSync on the channel medium, each subscriber with positioning reads the stream top of its channel
 once per Config.ClientChannelPositionCheckDelay. A large channel with recovery should enable SharedPositionSync.
+
+The results are counted in the metric `node_position_checks_total`, with the labels `result` and `shared`. The result
+`behind` is not a loss yet: the position is compared again after a pause. A check which compared nothing is not counted.
 
 ## Hash field TTL in Redis presence
 

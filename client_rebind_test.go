@@ -13,21 +13,22 @@ import (
 )
 
 // rebindPresenceRecorder records the users of the presence entries written and
-// removed by the node.
+// removed by the node, and the info of the last leave it published.
 type rebindPresenceRecorder struct {
 	*TestPresenceManager
 	mu        sync.Mutex
 	added     string
 	addedInfo []byte
 	removed   string
+	left      *ClientInfo
 }
 
-func (r *rebindPresenceRecorder) AddPresence(_ string, _ string, info *ClientInfo) error {
+func (r *rebindPresenceRecorder) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.added = info.UserID
 	r.addedInfo = info.ConnInfo
-	return nil
+	r.mu.Unlock()
+	return r.TestPresenceManager.AddPresence(ctx, ch, info, opts)
 }
 
 func (r *rebindPresenceRecorder) info() []byte {
@@ -36,11 +37,24 @@ func (r *rebindPresenceRecorder) info() []byte {
 	return r.addedInfo
 }
 
-func (r *rebindPresenceRecorder) RemovePresence(_ string, _ string, userID string) error {
+func (r *rebindPresenceRecorder) RemovePresence(ctx context.Context, ch string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	r.mu.Lock()
+	r.removed = info.UserID
+	r.mu.Unlock()
+	res, err := r.TestPresenceManager.RemovePresence(ctx, ch, info, opts)
+	if res.Left {
+		r.mu.Lock()
+		r.left = info
+		r.mu.Unlock()
+	}
+	return res, err
+}
+
+// lastLeft returns the info of the last leave published through RemovePresence.
+func (r *rebindPresenceRecorder) lastLeft() *ClientInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.removed = userID
-	return nil
+	return r.left
 }
 
 func (r *rebindPresenceRecorder) users() (string, string) {
@@ -176,39 +190,50 @@ func TestClientRebindPresenceSynchronous(t *testing.T) {
 	require.Equal(t, "old", removed)
 }
 
-// rebindInfoBroker keeps the ClientInfo of the last publication and of the last
-// leave the node sent. The memory broker does the work.
+// TestClientRebindNoJoinLeave checks that moving the presence of a connection in a
+// channel with join and leave publishes neither a join nor a leave.
+func TestClientRebindNoJoinLeave(t *testing.T) {
+	recorder := &rebindPresenceRecorder{TestPresenceManager: NewTestPresenceManager()}
+	node := nodeWithPresenceManager(recorder)
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	client := newTestClientV2(t, node, "old")
+	client.OnSubscribe(func(event SubscribeEvent, cb SubscribeCallback) {
+		cb(SubscribeReply{Options: SubscribeOptions{EmitPresence: true, EmitJoinLeave: true}}, nil)
+	})
+	connectClientV2(t, client)
+	subscribeClientV2(t, client, "test")
+	joins := atomic.LoadInt32(&recorder.joinCount)
+	leaves := atomic.LoadInt32(&recorder.leaveCount)
+
+	require.NoError(t, client.Rebind(RebindOptions{UserID: "new"}))
+	added, removed := recorder.users()
+	require.Equal(t, "new", added)
+	require.Equal(t, "old", removed)
+	require.Equal(t, joins, atomic.LoadInt32(&recorder.joinCount))
+	require.Equal(t, leaves, atomic.LoadInt32(&recorder.leaveCount))
+	require.Nil(t, recorder.lastLeft())
+}
+
+// rebindInfoBroker keeps the ClientInfo of the last publication the node sent.
+// The memory broker does the work.
 type rebindInfoBroker struct {
 	*MemoryBroker
 	mu        sync.Mutex
 	published *ClientInfo
-	left      *ClientInfo
 }
 
-func (b *rebindInfoBroker) Publish(ch string, data []byte, opts PublishOptions) (PublishResult, error) {
+func (b *rebindInfoBroker) Publish(ctx context.Context, ch string, data []byte, opts PublishOptions) (PublishResult, error) {
 	b.mu.Lock()
 	b.published = opts.ClientInfo
 	b.mu.Unlock()
-	return b.MemoryBroker.Publish(ch, data, opts)
-}
-
-func (b *rebindInfoBroker) PublishLeave(ch string, info *ClientInfo) error {
-	b.mu.Lock()
-	b.left = info
-	b.mu.Unlock()
-	return b.MemoryBroker.PublishLeave(ch, info)
+	return b.MemoryBroker.Publish(ctx, ch, data, opts)
 }
 
 func (b *rebindInfoBroker) lastPublished() *ClientInfo {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.published
-}
-
-func (b *rebindInfoBroker) lastLeft() *ClientInfo {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.left
 }
 
 func newRebindInfoNode(t *testing.T, presenceManager PresenceManager) (*Node, *rebindInfoBroker) {
@@ -274,8 +299,8 @@ func TestRebindReplacesInfo(t *testing.T) {
 
 	// The leave carries the user and the info the connection has when it leaves.
 	client.Unsubscribe("test")
-	require.Equal(t, "new", broker.lastLeft().UserID)
-	require.Equal(t, []byte(`{"name":"expiring"}`), broker.lastLeft().ConnInfo)
+	require.Equal(t, "new", recorder.lastLeft().UserID)
+	require.Equal(t, []byte(`{"name":"expiring"}`), recorder.lastLeft().ConnInfo)
 
 	// Nil clears the info of an anonymous connection in presence, publications and leave.
 	subscribeClientV2(t, client, "test")
@@ -283,8 +308,8 @@ func TestRebindReplacesInfo(t *testing.T) {
 	require.Nil(t, recorder.info())
 	require.Nil(t, publishInfo(t, client, broker).ConnInfo)
 	client.Unsubscribe("test")
-	require.Equal(t, "", broker.lastLeft().UserID)
-	require.Nil(t, broker.lastLeft().ConnInfo)
+	require.Equal(t, "", recorder.lastLeft().UserID)
+	require.Nil(t, recorder.lastLeft().ConnInfo)
 }
 
 // TestClientRebindRaces runs Rebind concurrently with UserID readers, the keyed
@@ -528,8 +553,8 @@ func newMemoryPresenceNode(t *testing.T) *Node {
 func requireNoPresence(t *testing.T, node *Node, channel string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		res, err := node.Presence(channel)
-		return err == nil && len(res.Presence) == 0
+		res, err := node.Presence(channel, PresenceOptions{})
+		return err == nil && len(res.Items) == 0
 	}, 5*time.Second, 5*time.Millisecond)
 }
 
@@ -547,9 +572,9 @@ func TestClientRebindUnsubscribeDuringPresenceMove(t *testing.T) {
 	})
 	connectClientV2(t, client)
 	subscribeClientV2(t, client, "test")
-	res, err := node.Presence("test")
+	res, err := node.Presence("test", PresenceOptions{})
 	require.NoError(t, err)
-	require.Len(t, res.Presence, 1)
+	require.Len(t, res.Items, 1)
 
 	var once sync.Once
 	hook := func(channel string) {
@@ -614,26 +639,37 @@ func TestClientRebindSubscribeUnsubscribeLoop(t *testing.T) {
 }
 
 // unsubscribeOnAddPresence runs an Unsubscribe of the channel from inside the
-// first AddPresence call, after updateChannelPresence has checked the channel is
-// still subscribed and before the entry is written.
+// first AddPresence call. That call comes after the presence of the old user was
+// removed and before the moved entry is written. It records the leaves published.
 type unsubscribeOnAddPresence struct {
 	*MemoryPresenceManager
 	client *Client
 	armed  atomic.Bool
+	mu     sync.Mutex
+	leaves []*ClientInfo
 }
 
-func (p *unsubscribeOnAddPresence) AddPresence(ch string, clientID string, info *ClientInfo) error {
+func (p *unsubscribeOnAddPresence) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
 	if p.armed.CompareAndSwap(true, false) {
 		p.client.Unsubscribe(ch)
 	}
-	return p.MemoryPresenceManager.AddPresence(ch, clientID, info)
+	return p.MemoryPresenceManager.AddPresence(ctx, ch, info, opts)
 }
 
-// TestClientRebindUnsubscribeInsideAddPresence covers the window the subscription
-// recheck exists for: an unsubscribe lands between the membership check and the
-// add of the moved presence. The entry written after the unsubscribe must be
-// removed again, so the channel ends with no presence entry.
-func TestClientRebindUnsubscribeInsideAddPresence(t *testing.T) {
+func (p *unsubscribeOnAddPresence) RemovePresence(ctx context.Context, ch string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	res, err := p.MemoryPresenceManager.RemovePresence(ctx, ch, info, opts)
+	if res.Left {
+		p.mu.Lock()
+		p.leaves = append(p.leaves, info)
+		p.mu.Unlock()
+	}
+	return res, err
+}
+
+// newUnsubscribeOnAddPresenceTest returns a node with an unsubscribeOnAddPresence
+// manager, and a client subscribed to "test" with presence and join/leave. The
+// manager runs the unsubscribe on the next AddPresence, which is the one of a Rebind.
+func newUnsubscribeOnAddPresenceTest(t *testing.T) (*Node, *Client, *unsubscribeOnAddPresence) {
 	node, err := New(Config{LogHandler: func(LogEntry) {}})
 	require.NoError(t, err)
 	mem, err := NewMemoryPresenceManager(node, MemoryPresenceManagerConfig{})
@@ -641,22 +677,52 @@ func TestClientRebindUnsubscribeInsideAddPresence(t *testing.T) {
 	pm := &unsubscribeOnAddPresence{MemoryPresenceManager: mem}
 	node.SetPresenceManager(pm)
 	require.NoError(t, node.Run())
-	defer func() { _ = node.Shutdown(context.Background()) }()
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	client := newTestClientV2(t, node, "old")
 	client.OnSubscribe(func(event SubscribeEvent, cb SubscribeCallback) {
-		cb(SubscribeReply{Options: SubscribeOptions{EmitPresence: true}}, nil)
+		cb(SubscribeReply{Options: SubscribeOptions{EmitPresence: true, EmitJoinLeave: true}}, nil)
 	})
 	connectClientV2(t, client)
 	subscribeClientV2(t, client, "test")
 	pm.client = client
 	pm.armed.Store(true)
+	return node, client, pm
+}
+
+// TestClientRebindUnsubscribeInsideAddPresence covers the window the subscription
+// recheck exists for: an unsubscribe lands between the removal and the add of the
+// moved presence. The entry written after the unsubscribe must be removed again,
+// so the channel ends with no presence entry.
+func TestClientRebindUnsubscribeInsideAddPresence(t *testing.T) {
+	node, client, pm := newUnsubscribeOnAddPresenceTest(t)
 
 	require.NoError(t, client.Rebind(RebindOptions{UserID: "new"}))
 	require.False(t, pm.armed.Load(), "the unsubscribe hook must have run during Rebind")
 
 	require.False(t, client.isSubscribed("test"))
 	requireNoPresence(t, node, "test")
+}
+
+// TestClientRebindUnsubscribeBetweenRemovalAndAdd checks that an unsubscribe which
+// runs between the removal and the add of the move publishes no leave itself, and
+// that the removal of the entry just added publishes exactly one, with the new user
+// and info, and leaves no presence entry.
+func TestClientRebindUnsubscribeBetweenRemovalAndAdd(t *testing.T) {
+	node, client, pm := newUnsubscribeOnAddPresenceTest(t)
+
+	require.NoError(t, client.Rebind(RebindOptions{UserID: "new", Info: []byte(`{"name":"new"}`)}))
+	require.False(t, pm.armed.Load(), "the unsubscribe hook must have run during Rebind")
+
+	require.False(t, client.isSubscribed("test"))
+	requireNoPresence(t, node, "test")
+
+	pm.mu.Lock()
+	leaves := pm.leaves
+	pm.mu.Unlock()
+	require.Len(t, leaves, 1)
+	require.Equal(t, "new", leaves[0].UserID)
+	require.Equal(t, []byte(`{"name":"new"}`), leaves[0].ConnInfo)
 }
 
 func TestStoreUserSameUserNoAlloc(t *testing.T) {

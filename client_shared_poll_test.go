@@ -50,7 +50,7 @@ func newTestNodeWithSharedPoll(t *testing.T, opts ...SharedPollChannelOptions) *
 	err = node.Run()
 	require.NoError(t, err)
 
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -635,7 +635,7 @@ func TestSharedPollRefresh_VersionIncreased(t *testing.T) {
 	transport := newTestTransport(func() {})
 	transport.setProtocolVersion(ProtocolVersion2)
 	ctx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, err := newClient(ctx, node, transport)
+	client, err := newClient(t, ctx, node, transport)
 	require.NoError(t, err)
 
 	connectClientV2(t, client)
@@ -1898,7 +1898,7 @@ func TestSharedPollDelta_FirstPubIsFull(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClientDelta(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -1972,7 +1972,7 @@ func TestSharedPollDelta_SubsequentPubIsDelta(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClientDelta(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -2110,7 +2110,7 @@ func TestSharedPollDelta_NoDeltaWithoutKeepLatestData(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClientDelta(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -2180,7 +2180,7 @@ func TestSharedPollDelta_DeltaApplicable(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClientDelta(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -2979,9 +2979,14 @@ func TestSharedPollAutoNotify_ExistingKeyNoNotify(t *testing.T) {
 	trackSharedPollClient(t, client1, "test:channel", []*protocol.KeyedItem{
 		{Key: "key1", Version: 0},
 	})
-	require.Eventually(t, func() bool { return callCount.Load() >= 1 },
-		5*time.Second, 10*time.Millisecond,
-		"expected cold-key auto-poll to fire")
+	// The key is warm when the data of the first poll has arrived: while the poll is
+	// in flight a new subscriber waits for it, without a call.
+	require.Eventually(t, func() bool {
+		client1.mu.RLock()
+		defer client1.mu.RUnlock()
+		ks := client1.keyed.trackedKeys["test:channel"]["key1"]
+		return ks != nil && ks.version >= 1
+	}, 5*time.Second, 10*time.Millisecond, "expected cold-key auto-poll to fire")
 
 	// Client2 tracks the same key with version=0 → warm key → triggers
 	// notify for near-immediate delivery (call #2). version=0 means
@@ -3212,7 +3217,7 @@ func TestSharedPollCachedData_DeltaReadyAfterCache(t *testing.T) {
 	sink2 := make(chan []byte, 100)
 	transport2.sink = sink2
 	newCtx2 := SetCredentials(ctx2, &Credentials{UserID: "user2"})
-	client2, _ := newClient(newCtx2, node, transport2)
+	client2, _ := newClient(t, newCtx2, node, transport2)
 	connectClientV2(t, client2)
 	subscribeSharedPollClientDelta(t, client2, "test:channel")
 	result := trackSharedPollClientWithReply(t, client2, "test:channel", []*protocol.KeyedItem{
@@ -3337,7 +3342,7 @@ func TestSharedPollCachedData_DeltaReconstructsJSON(t *testing.T) {
 	sink2 := make(chan []byte, 100)
 	transport2.sink = sink2
 	newCtx2 := SetCredentials(ctx2, &Credentials{UserID: "user2"})
-	client2, _ := newClient(newCtx2, node, transport2)
+	client2, _ := newClient(t, newCtx2, node, transport2)
 	connectClientV2(t, client2)
 	subscribeSharedPollClientDelta(t, client2, "test:channel")
 	result := trackSharedPollClientWithReply(t, client2, "test:channel", []*protocol.KeyedItem{{Key: "key1", Version: 0}})
@@ -3468,7 +3473,7 @@ func testSharedPollCachedDataDeltaJSON(t *testing.T, dataV1, dataV2, wantFull []
 	sink2 := make(chan []byte, 100)
 	transport2.sink = sink2
 	newCtx2 := SetCredentials(ctx2, &Credentials{UserID: "user2"})
-	client2, _ := newClient(newCtx2, node, transport2)
+	client2, _ := newClient(t, newCtx2, node, transport2)
 	connectClientV2(t, client2)
 	subscribeSharedPollClientDelta(t, client2, "test:channel")
 	result := trackSharedPollClientWithReply(t, client2, "test:channel", []*protocol.KeyedItem{{Key: "key1", Version: 0}})
@@ -3625,7 +3630,7 @@ func TestSharedPoll_PrevDataNotUsedWhenKeepLatestData(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClientDelta(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -5141,7 +5146,7 @@ func TestKeyedBroadcast_OrderedDeliveryUnderConcurrentBroadcasts(t *testing.T) {
 	sink := make(chan []byte, 4096)
 	transport.sink = sink
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	subscribeSharedPollClient(t, client, "test:channel")
 	trackSharedPollClient(t, client, "test:channel", []*protocol.KeyedItem{
@@ -5328,7 +5333,7 @@ func TestSharedPoll_NeedsBroadcast_StaleBackendAtBumpedVersion(t *testing.T) {
 	sink := make(chan []byte, 100)
 	transport.sink = sink
 	credCtx := SetCredentials(ctx, &Credentials{UserID: "user2"})
-	client2, err := newClient(credCtx, node, transport)
+	client2, err := newClient(t, credCtx, node, transport)
 	require.NoError(t, err)
 	connectClientV2(t, client2)
 	subscribeSharedPollClient(t, client2, "test:channel")
@@ -5442,9 +5447,9 @@ func (b *controllableSubscribeBroker) Subscribe(channels ...string) error {
 	return b.MemoryBroker.Subscribe(channels...)
 }
 
-func (b *controllableSubscribeBroker) Publish(ch string, data []byte, opts PublishOptions) (PublishResult, error) {
+func (b *controllableSubscribeBroker) Publish(ctx context.Context, ch string, data []byte, opts PublishOptions) (PublishResult, error) {
 	b.publishCount.Add(1)
-	return b.MemoryBroker.Publish(ch, data, opts)
+	return b.MemoryBroker.Publish(ctx, ch, data, opts)
 }
 
 // TestSharedPollTrackKeys_RollbackDoesNotOrphanConcurrentTrack exercises the
@@ -5505,7 +5510,7 @@ func TestSharedPollTrackKeys_RollbackDoesNotOrphanConcurrentTrack(t *testing.T) 
 
 	node.SetBroker(ctrlBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	opts := SharedPollChannelOptions{
 		Mode:                 SharedPollModeVersioned,
@@ -5664,7 +5669,7 @@ func TestSharedPollTrackKeys_LimitRollback_DoesNotOrphanConcurrentHubJoin(t *tes
 
 	node.SetBroker(ctrlBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	opts := SharedPollChannelOptions{
 		Mode:                 SharedPollModeVersioned,
@@ -5816,7 +5821,7 @@ func TestSharedPollRevokeKeys_UnsubscribesBroker(t *testing.T) {
 	require.NoError(t, err)
 	node.SetBroker(memBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	channel := "test:revoke_broker"
 	key := "key1"
@@ -5920,7 +5925,7 @@ func TestSharedPollSubscribeToBrokerKeys_PublishDuringWindow(t *testing.T) {
 
 	node.SetBroker(ctrlBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	opts := SharedPollChannelOptions{
 		Mode:                 SharedPollModeVersioned,
@@ -6032,7 +6037,7 @@ func TestSharedPollPublish_RoutesToBrokerWithoutLocalTrack(t *testing.T) {
 	}
 	node.SetBroker(ctrlBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	// Sanity: no channel state, no local track, no broker subscription.
 	channel := "test:publish_no_local_track"
@@ -6098,7 +6103,7 @@ func TestSharedPollPublish_LocalOnlyDoesNotUseBroker(t *testing.T) {
 	}
 	node.SetBroker(ctrlBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	require.NoError(t, node.SharedPollPublish(
 		context.Background(), "test:local_only", "key1", 1, "", []byte(`"x"`),
@@ -6151,7 +6156,7 @@ func TestSharedPollTrackKeys_PublishEnabledDrift(t *testing.T) {
 	require.NoError(t, err)
 	node.SetBroker(memBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	channel := "test:opts_drift"
 
@@ -6237,7 +6242,7 @@ func TestSharedPollRevokeKeys_PartialUserFilter_KeepsBrokerSubscribed(t *testing
 	require.NoError(t, err)
 	node.SetBroker(memBroker)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	channel := "test:revoke_partial"
 	key := "shared"

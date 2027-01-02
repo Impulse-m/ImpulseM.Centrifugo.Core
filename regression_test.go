@@ -290,7 +290,7 @@ func TestConnect_ServerSideSubs_NodeSubscribeSameChannel(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				tr := &countingTransport{pingInterval: time.Second, pongTimeout: -1}
-				client, err := newClient(SetCredentials(ctx, &Credentials{UserID: user}), node, tr)
+				client, err := newClient(t, SetCredentials(ctx, &Credentials{UserID: user}), node, tr)
 				if err != nil {
 					cancel()
 					return
@@ -354,7 +354,7 @@ func TestConnect_ServerSideSubs_CloseRace(t *testing.T) {
 			for r := 0; r < rounds; r++ {
 				ctx, cancel := context.WithCancel(context.Background())
 				tr := &countingTransport{pingInterval: 50 * time.Millisecond, pongTimeout: -1}
-				client, err := newClient(SetCredentials(ctx, &Credentials{UserID: "u" + strconv.Itoa(w)}), node, tr)
+				client, err := newClient(t, SetCredentials(ctx, &Credentials{UserID: "u" + strconv.Itoa(w)}), node, tr)
 				if err != nil {
 					cancel()
 					return
@@ -751,9 +751,9 @@ type countingBroker struct {
 	historyCalls atomic.Int64
 }
 
-func (b *countingBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *countingBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	b.historyCalls.Add(1)
-	return b.Broker.History(ch, opts)
+	return b.Broker.History(ctx, ch, opts)
 }
 
 func newPositionTestNode(t *testing.T) (*Node, *countingBroker) {
@@ -885,6 +885,7 @@ func TestPositionTick_PositionCheckTimeAdvances(t *testing.T) {
 // RTT is atomic so a test can add latency only after the setup phase (each
 // subscribe with EmitPresence pays one AddPresence too).
 type slowPresenceManager struct {
+	noPresenceEvents
 	rttNanos atomic.Int64
 	calls    atomic.Int64
 }
@@ -899,20 +900,22 @@ func (m *slowPresenceManager) setRTT(rtt time.Duration) {
 	m.rttNanos.Store(int64(rtt))
 }
 
-func (m *slowPresenceManager) Presence(_ string) (map[string]*ClientInfo, error) {
-	return nil, nil
+func (m *slowPresenceManager) Presence(ctx context.Context, _ string, _ PresenceOptions) (PresenceResult, error) {
+	return PresenceResult{}, nil
 }
-func (m *slowPresenceManager) PresenceStats(_ string) (PresenceStats, error) {
+func (m *slowPresenceManager) PresenceStats(ctx context.Context, _ string) (PresenceStats, error) {
 	return PresenceStats{}, nil
 }
-func (m *slowPresenceManager) AddPresence(_ string, _ string, _ *ClientInfo) error {
+func (m *slowPresenceManager) AddPresence(ctx context.Context, _ string, _ *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
 	m.calls.Add(1)
 	if rtt := m.rttNanos.Load(); rtt > 0 {
 		time.Sleep(time.Duration(rtt))
 	}
-	return nil
+	return AddPresenceResult{}, nil
 }
-func (m *slowPresenceManager) RemovePresence(_ string, _ string, _ string) error { return nil }
+func (m *slowPresenceManager) RemovePresence(ctx context.Context, _ string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	return RemovePresenceResult{}, nil
+}
 
 func newSlowPresenceNode(t *testing.T, pm PresenceManager, presenceIvl time.Duration) *Node {
 	node, err := New(Config{
@@ -1046,6 +1049,7 @@ func TestPresenceLoop_BlocksClose(t *testing.T) {
 // re-added by a presence tick after close removed it) can be detected, and can
 // simulate PresenceManager latency.
 type trackingPresenceManager struct {
+	noPresenceEvents
 	mu      sync.Mutex
 	entries map[string]map[string]struct{} // channel -> clientID
 	rtt     time.Duration
@@ -1060,13 +1064,17 @@ func newTrackingPresenceManager(rtt time.Duration) *trackingPresenceManager {
 	}
 }
 
-func (m *trackingPresenceManager) Presence(_ string) (map[string]*ClientInfo, error) {
-	return nil, nil
+func (m *trackingPresenceManager) Presence(ctx context.Context, _ string, _ PresenceOptions) (PresenceResult, error) {
+	return PresenceResult{}, nil
 }
-func (m *trackingPresenceManager) PresenceStats(_ string) (PresenceStats, error) {
+func (m *trackingPresenceManager) PresenceStats(ctx context.Context, _ string) (PresenceStats, error) {
 	return PresenceStats{}, nil
 }
-func (m *trackingPresenceManager) AddPresence(ch string, clientID string, _ *ClientInfo) error {
+func (m *trackingPresenceManager) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
+	clientID := info.ClientID
+	if opts.SkipStore {
+		return AddPresenceResult{}, nil
+	}
 	if m.rtt > 0 {
 		time.Sleep(m.rtt)
 	}
@@ -1077,9 +1085,13 @@ func (m *trackingPresenceManager) AddPresence(ch string, clientID string, _ *Cli
 		m.entries[ch] = map[string]struct{}{}
 	}
 	m.entries[ch][clientID] = struct{}{}
-	return nil
+	return AddPresenceResult{}, nil
 }
-func (m *trackingPresenceManager) RemovePresence(ch string, clientID string, _ string) error {
+func (m *trackingPresenceManager) RemovePresence(ctx context.Context, ch string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	if opts.SkipStore {
+		return RemovePresenceResult{}, nil
+	}
+	clientID := info.ClientID
 	m.removes.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1089,7 +1101,7 @@ func (m *trackingPresenceManager) RemovePresence(ch string, clientID string, _ s
 			delete(m.entries, ch)
 		}
 	}
-	return nil
+	return RemovePresenceResult{}, nil
 }
 func (m *trackingPresenceManager) liveEntries() int {
 	m.mu.Lock()
@@ -1110,11 +1122,9 @@ type stressOpts struct {
 	concurrency int
 	positioning bool
 	// explicitUnsub races an explicit unsubscribe() against an in-flight presence
-	// tick. Unlike close(), unsubscribe() does not take presenceMu, so a tick
-	// that already passed its c.channels[ch] check can re-add presence after
-	// unsubscribe removed it. That resurrection race is PRE-EXISTING on master
-	// (verified by A/B) and is not what these tests are guarding, so it is off by
-	// default. See TestPresenceStress_KnownUnsubscribeRace.
+	// tick. Unlike close(), unsubscribe() does not take presenceMu: it hands its
+	// presence removal to the tick instead (see handOverLeaveToTickLocked). Off
+	// by default, see TestPresenceStress_UnsubscribeRace.
 	explicitUnsub bool
 }
 
@@ -1177,7 +1187,7 @@ func runPresenceStress(t *testing.T, o stressOpts) {
 				ctx, cancel := context.WithCancel(context.Background())
 				tr := &countingTransport{pingInterval: 20 * time.Millisecond, pongTimeout: -1}
 				newCtx := SetCredentials(ctx, &Credentials{UserID: "u" + strconv.Itoa(w)})
-				client, err := newClient(newCtx, node, tr)
+				client, err := newClient(t, newCtx, node, tr)
 				if err != nil {
 					cancel()
 					return
@@ -1253,8 +1263,8 @@ func TestPresenceStress_Runtime_FastPM(t *testing.T) {
 // removed the entry, leaving it to linger until PresenceTTL (60s by default).
 //
 // This race pre-dates the presence tick changes — A/B against master leaked
-// 78/55 entries here — and is fixed by the post-add re-check in
-// updateChannelPresence (see removeRacedPresence).
+// 78/55 entries here — and is fixed by handing the unsubscribe's presence
+// removal to the tick (see handOverLeaveToTickLocked).
 func TestPresenceStress_UnsubscribeRace(t *testing.T) {
 	runPresenceStress(t, stressOpts{
 		useWheel: false, rtt: 2 * time.Millisecond, explicitUnsub: true,
@@ -1270,8 +1280,8 @@ func TestPresenceStress_UnsubscribeRace_Scheduler(t *testing.T) {
 }
 
 // Concurrent presence updates: several updates per connection are in flight at
-// once, so the unsubscribe race, the closing bail and the compensation all run
-// against parallel workers touching the same snapshot.
+// once, so the unsubscribe race, the closing bail and the handed-over leaves all
+// run against parallel workers touching the same snapshot.
 func TestPresenceStress_Concurrent(t *testing.T) {
 	runPresenceStress(t, stressOpts{
 		useWheel: false, rtt: 2 * time.Millisecond, concurrency: 8,
@@ -1297,7 +1307,7 @@ func TestPresenceStress_Concurrent_Scheduler(t *testing.T) {
 // (offloaded ticks), presence + position concurrency, and an explicit
 // unsubscribe race, under churn. It is the broadest -race exercise of the tick
 // machinery: presence workers, position workers, the closing bail, and
-// compensation all run concurrently against connect/subscribe/unsubscribe/close.
+// handed-over leaves all run concurrently against connect/subscribe/unsubscribe/close.
 func TestPresenceStress_KitchenSink(t *testing.T) {
 	runPresenceStress(t, stressOpts{
 		useWheel: true, rtt: time.Millisecond, concurrency: 8,
@@ -1428,7 +1438,7 @@ func TestPresenceTick_KeepsRefreshingPresence(t *testing.T) {
 // knobs must not add allocations when they are off, which is the default.
 //
 // A channel with no tick duties is used, so the only thing measured is the tick
-// machinery itself — snapshot, duty dispatch and compensation.
+// machinery itself — snapshot and duty dispatch.
 func TestPresenceTickDefaultIsAllocationFree(t *testing.T) {
 	node, err := New(Config{
 		LogLevel:           LogLevelError,
@@ -2053,7 +2063,7 @@ func TestRuntimeStability_SlowRefreshHandler(t *testing.T) {
 			// All connections expire at the same moment on purpose.
 			ExpireAt: time.Now().Unix() + 1,
 		})
-		client, err := newClient(newCtx, node, tr)
+		client, err := newClient(t, newCtx, node, tr)
 		require.NoError(t, err)
 		rw := testReplyWriterWrapper()
 		require.NoError(t, client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rw.rw))
@@ -2237,7 +2247,7 @@ func TestClientState_MetricsSettleToZeroAfterChurn(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				tr := &countingTransport{pingInterval: time.Second, pongTimeout: -1}
-				client, cErr := newClient(SetCredentials(ctx, &Credentials{UserID: user}), node, tr)
+				client, cErr := newClient(t, SetCredentials(ctx, &Credentials{UserID: user}), node, tr)
 				if cErr != nil {
 					cancel()
 					return
@@ -3280,7 +3290,7 @@ func TestStreamTopMatchesHistory(t *testing.T) {
 			viaHistory, err := node.History("test", WithHistoryMetaTTL(time.Minute))
 			require.NoError(t, err)
 
-			top, err := node.streamTop("test", time.Minute)
+			top, err := node.streamTop("test", time.Minute, 0)
 			require.NoError(t, err)
 
 			require.Equal(t, viaHistory.StreamPosition, top,
@@ -3302,12 +3312,12 @@ func TestStreamTopIsAllocationFree(t *testing.T) {
 
 	// Warm up any lazily initialized state (metrics label combinations etc).
 	for i := 0; i < 100; i++ {
-		_, err := node.streamTop("test", time.Minute)
+		_, err := node.streamTop("test", time.Minute, 0)
 		require.NoError(t, err)
 	}
 
 	allocs := minAllocsPerRun(5, 200, func() {
-		_, _ = node.streamTop("test", time.Minute)
+		_, _ = node.streamTop("test", time.Minute, 0)
 	})
 	require.Zero(t, allocs, "streamTop must not allocate, got %v allocs/op", allocs)
 }
@@ -3618,16 +3628,20 @@ func (t *countingTransport) Close(_ Disconnect) error { return nil }
 
 // noopPresenceManager is a PresenceManager whose operations do nothing, used by
 // presence-tick benchmarks that measure tick overhead independent of a backend.
-type noopPresenceManager struct{}
+type noopPresenceManager struct{ noPresenceEvents }
 
-func (m *noopPresenceManager) Presence(_ string) (map[string]*ClientInfo, error) {
-	return nil, nil
+func (m *noopPresenceManager) Presence(ctx context.Context, _ string, _ PresenceOptions) (PresenceResult, error) {
+	return PresenceResult{}, nil
 }
-func (m *noopPresenceManager) PresenceStats(_ string) (PresenceStats, error) {
+func (m *noopPresenceManager) PresenceStats(ctx context.Context, _ string) (PresenceStats, error) {
 	return PresenceStats{}, nil
 }
-func (m *noopPresenceManager) AddPresence(_ string, _ string, _ *ClientInfo) error { return nil }
-func (m *noopPresenceManager) RemovePresence(_ string, _ string, _ string) error   { return nil }
+func (m *noopPresenceManager) AddPresence(ctx context.Context, _ string, _ *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
+	return AddPresenceResult{}, nil
+}
+func (m *noopPresenceManager) RemovePresence(ctx context.Context, _ string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	return RemovePresenceResult{}, nil
+}
 
 // ===========================================================================
 // writer_timermode_integrity_test.go
@@ -3956,6 +3970,89 @@ func TestMapStatePhase_DuplicateReservationRejected(t *testing.T) {
 	}
 }
 
+// TestMapContinuation_LoadWentLiveMeanwhile: a continuation request finds the
+// load's reservation when it is validated, then a concurrent request takes the
+// load live before the phase handler looks for the reservation. The client is
+// subscribed, so the request must not get ErrorPermissionDenied, which clients
+// treat as the end of the subscription. The phases are called directly, as the
+// window is narrow in normal operation.
+func TestMapContinuation_LoadWentLiveMeanwhile(t *testing.T) {
+	node, _ := newTestNodeWithMapBroker(t)
+	setTestMapChannelOptionsConverging(node)
+	opts := SubscribeOptions{Type: SubscriptionTypeMap, EnablePositioning: true, EnableRecovery: true}
+	node.OnConnect(func(c *Client) {
+		c.OnSubscribe(func(e SubscribeEvent, cb SubscribeCallback) {
+			cb(SubscribeReply{Options: opts}, nil)
+		})
+	})
+	client := newTestConnectedClientV2(t, node, "u")
+	const ch = "continuation_live"
+
+	continuations := map[string]*protocol.SubscribeRequest{
+		"state":            {Phase: MapPhaseState, Cursor: "c"},
+		"stream":           {Phase: MapPhaseStream},
+		"stream recovery":  {Phase: MapPhaseStream, Recover: true},
+		"live":             {Phase: MapPhaseLive},
+		"live with cursor": {Phase: MapPhaseLive, Cursor: "c"},
+	}
+	requireErrors := func(want *Error) {
+		t.Helper()
+		for name, req := range continuations {
+			req.Channel, req.Type = ch, int32(SubscriptionTypeMap)
+			err := client.handleMapSubscribe(req, SubscribeReply{Options: opts}, nil, &protocol.Command{Id: 1}, time.Now(), testReplyWriterWrapper().rw)
+			require.Equal(t, want, err, name)
+		}
+	}
+
+	requireErrors(ErrorPermissionDenied) // Not subscribed.
+	res := subscribeMapClient(t, client, &protocol.SubscribeRequest{Channel: ch, Type: int32(SubscriptionTypeMap), Phase: MapPhaseState})
+	require.Equal(t, MapPhaseLive, res.Phase)
+	requireErrors(ErrorAlreadySubscribed)
+	require.True(t, client.IsSubscribed(ch))
+}
+
+// TestMapContinuation_WaitsUnsubscribePush: a server unsubscribe removed the
+// load's reservation, but did not write its push yet. The error of a continuation
+// request ends the subscription for the client, so it must come after the push.
+func TestMapContinuation_WaitsUnsubscribePush(t *testing.T) {
+	node, _ := newTestNodeWithMapBroker(t)
+	setTestMapChannelOptionsConverging(node)
+	client := newTestConnectedClientV2(t, node, "u")
+	const ch = "continuation_unsubscribed"
+
+	client.mu.Lock()
+	client.addPendingLeaveLocked(ch) // As unsubscribeWaiting, until the push is written.
+	client.mu.Unlock()
+	pushWritten := sync.OnceFunc(func() { client.finishPendingLeave(ch) })
+	defer pushWritten()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.handleMapSubscribe(
+			&protocol.SubscribeRequest{Channel: ch, Type: int32(SubscriptionTypeMap), Phase: MapPhaseStream},
+			SubscribeReply{Options: SubscribeOptions{Type: SubscriptionTypeMap, EnablePositioning: true, EnableRecovery: true}},
+			nil, &protocol.Command{Id: 1}, time.Now(), testReplyWriterWrapper().rw,
+		)
+	}()
+	require.Eventually(t, func() bool {
+		client.mu.RLock()
+		defer client.mu.RUnlock()
+		return client.tracking.changed != nil
+	}, 5*time.Second, time.Millisecond, "the request must wait for the unsubscribe")
+	select {
+	case err := <-errCh:
+		t.Fatalf("replied before the unsubscribe push: %v", err)
+	default:
+	}
+	pushWritten()
+	select {
+	case err := <-errCh:
+		require.Equal(t, ErrorPermissionDenied, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply after the unsubscribe push")
+	}
+}
+
 // blockingPresenceManager lets a test suspend AddPresence mid-call, so a close
 // can be landed precisely inside the subscribe's presence window.
 type blockingPresenceManager struct {
@@ -3965,12 +4062,12 @@ type blockingPresenceManager struct {
 	once    sync.Once
 }
 
-func (m *blockingPresenceManager) AddPresence(ch string, clientID string, info *ClientInfo) error {
+func (m *blockingPresenceManager) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
 	m.once.Do(func() {
 		close(m.entered)
 		<-m.release
 	})
-	return m.trackingPresenceManager.AddPresence(ch, clientID, info)
+	return m.trackingPresenceManager.AddPresence(ctx, ch, info, opts)
 }
 
 // TestSubscribeRollback_RemovesPresenceOnCloseDuringSubscribe guards the
@@ -4246,29 +4343,25 @@ type partialFailPresenceManager struct {
 	once    sync.Once
 }
 
-func (m *partialFailPresenceManager) AddPresence(ch string, clientID string, info *ClientInfo) error {
+func (m *partialFailPresenceManager) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
 	if m.failing.Load() {
 		m.once.Do(func() {
 			close(m.entered)
 			<-m.release
 		})
 	}
-	_ = m.trackingPresenceManager.AddPresence(ch, clientID, info)
+	_, _ = m.trackingPresenceManager.AddPresence(ctx, ch, info, opts)
 	if m.failing.Load() {
-		return fmt.Errorf("partial presence failure")
+		return AddPresenceResult{}, fmt.Errorf("partial presence failure")
 	}
-	return nil
+	return AddPresenceResult{}, nil
 }
 
-// TestPresenceTick_CompensatesAfterPartialFailure pins the `attempted` return of
-// updateChannelPresence. A presence add issued by the tick can land after a
-// concurrent unsubscribe already removed the entry, resurrecting it; that is
-// what compensateRacedPresence exists to undo. The add may also report an error
-// while still having landed server-side (partial multi-step update). Marking the
-// channel compensation-eligible only on a nil error therefore leaked exactly the
-// entry the compensation was added to remove — it must be marked whenever an add
-// was issued.
-func TestPresenceTick_CompensatesAfterPartialFailure(t *testing.T) {
+// TestPresenceTick_UnsubscribeDuringFailedAdd: an unsubscribe while the tick's
+// presence add is in flight hands its presence removal to the tick, which does
+// it after the add returned, also when the add reports an error but its write
+// landed (partial multi-step update): the entry is not left until PresenceTTL.
+func TestPresenceTick_UnsubscribeDuringFailedAdd(t *testing.T) {
 	pm := &partialFailPresenceManager{
 		trackingPresenceManager: trackingPresenceManager{entries: map[string]map[string]struct{}{}},
 		entered:                 make(chan struct{}),
@@ -4293,36 +4386,19 @@ func TestPresenceTick_CompensatesAfterPartialFailure(t *testing.T) {
 
 	// From here every add suspends once, then records the entry and reports an error.
 	pm.failing.Store(true)
-
-	client.mu.RLock()
-	chCtx := client.channels[ch]
-	client.mu.RUnlock()
-	snapshot := []channelTickItem{{channel: ch, ctx: chCtx, duties: dutyPresence}}
-
-	var tickDone sync.WaitGroup
-	tickDone.Add(1)
+	tickDone := make(chan struct{})
 	go func() {
-		defer tickDone.Done()
-		client.updateChannelPresenceItem(&snapshot[0])
+		defer close(tickDone)
+		client.updatePresence()
 	}()
+	<-pm.entered // The tick passed its channel check and is inside the add.
 
-	<-pm.entered // the tick passed its channel-existence check and is inside the add
-
-	// The unsubscribe removes the channel and its presence entry while the tick's
-	// add is still in flight.
-	_ = client.unsubscribe(ch, unsubscribeClient, nil)
-	require.Equal(t, 0, pm.liveEntries(), "precondition: unsubscribe removed the entry")
+	require.NoError(t, client.unsubscribe(ch, unsubscribeClient, nil))
+	require.Equal(t, 1, pm.liveEntries(), "the removal is handed to the tick")
 
 	close(pm.release)
-	tickDone.Wait()
-
-	require.True(t, snapshot[0].presenceAdded,
-		"a presence add that errored must still be marked — the entry may exist server-side")
-	require.Equal(t, 1, pm.liveEntries(), "precondition: the raced tick add resurrected the entry")
-
-	client.compensateRacedPresence(snapshot)
-	require.Equal(t, 0, pm.liveEntries(),
-		"presence resurrected by a partially-failed tick add was not compensated — leaks until PresenceTTL")
+	<-tickDone
+	require.Equal(t, 0, pm.liveEntries(), "presence added back by the tick's add left behind")
 }
 
 // TestMapLivePhase_TakesPaginationLock pins the serialization of the direct
@@ -4380,11 +4456,11 @@ type historyErrorBroker struct {
 	fail atomic.Bool
 }
 
-func (b *historyErrorBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *historyErrorBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	if b.fail.Load() {
 		return nil, StreamPosition{}, fmt.Errorf("history unavailable")
 	}
-	return b.MemoryBroker.History(ch, opts)
+	return b.MemoryBroker.History(ctx, ch, opts)
 }
 
 // TestSubscribeCmd_RemovesPresenceWhenSubscribeFailsAfterAdd covers the presence
@@ -4537,6 +4613,7 @@ func TestMapCommit_InstallsOverOccupiedChannelSlot(t *testing.T) {
 // lets a test block exactly one AddPresence or RemovePresence call to hold the
 // connection's close path open at a chosen point.
 type gatedPresenceManager struct {
+	noPresenceEvents
 	mu      sync.Mutex
 	present map[string]map[string]bool
 
@@ -4560,21 +4637,25 @@ func newGatedPresenceManager() *gatedPresenceManager {
 	}
 }
 
-func (m *gatedPresenceManager) Presence(ch string) (map[string]*ClientInfo, error) {
+func (m *gatedPresenceManager) Presence(ctx context.Context, ch string, _ PresenceOptions) (PresenceResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	res := map[string]*ClientInfo{}
+	var entries []PresenceItem
 	for clientID := range m.present[ch] {
-		res[clientID] = &ClientInfo{ClientID: clientID}
+		entries = append(entries, PresenceItem{Info: &ClientInfo{ClientID: clientID}})
 	}
-	return res, nil
+	return PresenceResult{Items: entries}, nil
 }
 
-func (m *gatedPresenceManager) PresenceStats(_ string) (PresenceStats, error) {
+func (m *gatedPresenceManager) PresenceStats(ctx context.Context, _ string) (PresenceStats, error) {
 	return PresenceStats{}, nil
 }
 
-func (m *gatedPresenceManager) AddPresence(ch string, clientID string, _ *ClientInfo) error {
+func (m *gatedPresenceManager) AddPresence(ctx context.Context, ch string, info *ClientInfo, opts AddPresenceOptions) (AddPresenceResult, error) {
+	clientID := info.ClientID
+	if opts.SkipStore {
+		return AddPresenceResult{}, nil
+	}
 	if m.addArmed.CompareAndSwap(true, false) {
 		m.addEntered <- ch
 		<-m.addRelease
@@ -4585,10 +4666,14 @@ func (m *gatedPresenceManager) AddPresence(ch string, clientID string, _ *Client
 		m.present[ch] = map[string]bool{}
 	}
 	m.present[ch][clientID] = true
-	return nil
+	return AddPresenceResult{}, nil
 }
 
-func (m *gatedPresenceManager) RemovePresence(ch string, clientID string, _ string) error {
+func (m *gatedPresenceManager) RemovePresence(ctx context.Context, ch string, info *ClientInfo, opts RemovePresenceOptions) (RemovePresenceResult, error) {
+	if opts.SkipStore {
+		return RemovePresenceResult{}, nil
+	}
+	clientID := info.ClientID
 	if m.removeArmed.CompareAndSwap(true, false) {
 		m.removeEntered <- ch
 		<-m.removeRelease
@@ -4599,7 +4684,7 @@ func (m *gatedPresenceManager) RemovePresence(ch string, clientID string, _ stri
 	if len(m.present[ch]) == 0 {
 		delete(m.present, ch)
 	}
-	return nil
+	return RemovePresenceResult{}, nil
 }
 
 func (m *gatedPresenceManager) numPresent() int {
@@ -4786,4 +4871,31 @@ func TestClose_TransportTeardownNotGatedByInFlightPresenceTick(t *testing.T) {
 	require.Zero(t, pm.numPresent(),
 		"presence added by the in-flight tick must still be removed by the cleanup")
 	require.Zero(t, node.hub.NumSubscribers(channel))
+}
+
+// A hole in the history is not a recovered stream, also when its first and last
+// publications are the expected ones.
+func TestIsStreamRecovered_Hole(t *testing.T) {
+	history := func(top uint64, offsets ...uint64) HistoryResult {
+		res := HistoryResult{StreamPosition: StreamPosition{Offset: top, Epoch: "e"}}
+		for _, offset := range offsets {
+			res.Publications = append(res.Publications, &Publication{Offset: offset})
+		}
+		return res
+	}
+	for _, tt := range []struct {
+		history   HistoryResult
+		recovered bool
+	}{
+		{history(5), true},
+		{history(6, 6), true},
+		{history(8, 6, 7, 8), true},
+		{history(8, 6, 8), false},
+		{history(9, 6, 8, 8, 9), false},
+		{history(8, 7, 8), false},
+		{history(8, 6, 7), false},
+	} {
+		_, recovered := isStreamRecovered(tt.history, 5, "e", nil, nil)
+		require.Equal(t, tt.recovered, recovered, "%v", tt.history.Publications)
+	}
 }

@@ -46,7 +46,7 @@ func benchSubscribedClients(b *testing.B, n *Node, numSubs int, ch string, proto
 		transport.setProtocolType(proto(i))
 		transport.sink = nil
 		ctx, cancel := context.WithCancel(context.Background())
-		b.Cleanup(cancel)
+		addCleanup(b, cancel)
 		c := newTestConnectedClientWithTransport(b, ctx, n, transport, "user"+strconv.Itoa(i))
 		subscribeClientV2(b, c, ch)
 		clients = append(clients, c)
@@ -89,6 +89,30 @@ func BenchmarkHubBroadcastOffset_1Sub(b *testing.B)     { benchBroadcast(b, 1, t
 func BenchmarkHubBroadcastOffset_100Subs(b *testing.B)  { benchBroadcast(b, 100, true) }
 func BenchmarkHubBroadcastOffset_1000Subs(b *testing.B) { benchBroadcast(b, 1000, true) }
 
+// BenchmarkHubBroadcastJoin_10kSubs5Receivers broadcasts joins in a channel of
+// 10k subscribers of which 5 receive join/leave pushes, as in a big room with
+// presence where a few clients show joins and leaves.
+func BenchmarkHubBroadcastJoin_10kSubs5Receivers(b *testing.B) {
+	const ch = "bench"
+	n := defaultTestNodeBenchmark(b)
+	defer func() { _ = n.Shutdown(context.Background()) }()
+	clients := benchSubscribedClients(b, n, 10000, ch, allJSON)
+	for _, c := range clients[:5] {
+		enablePushJoinLeave(b, n, c, ch)
+	}
+	info := &ClientInfo{ClientID: "joiner", UserID: "u"}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := n.hub.broadcastJoin(ch, info, ChannelBatchConfig{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	drain(clients[:5])
+	b.StopTimer()
+}
+
 // BenchmarkHubBroadcastManyChannels broadcasts across many channels
 // concurrently — the shape that exposes per-broadcast (rather than
 // per-subscriber) costs such as metric label lookups and prepared-data map
@@ -107,7 +131,7 @@ func BenchmarkHubBroadcastManyChannels(b *testing.B) {
 			transport := newTestTransport(func() {})
 			transport.sink = nil
 			ctx, cancel := context.WithCancel(context.Background())
-			b.Cleanup(cancel)
+			addCleanup(b, cancel)
 			c := newTestConnectedClientWithTransport(b, ctx, n, transport, "u"+strconv.Itoa(i)+"_"+strconv.Itoa(j))
 			subscribeClientV2(b, c, channels[i])
 			clients = append(clients, c)
@@ -168,11 +192,11 @@ type delayedHistoryBroker struct {
 	delays map[string]time.Duration
 }
 
-func (b *delayedHistoryBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *delayedHistoryBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	if d := b.delays[ch]; d > 0 {
 		time.Sleep(d)
 	}
-	return b.MemoryBroker.History(ch, opts)
+	return b.MemoryBroker.History(ctx, ch, opts)
 }
 
 // BenchmarkPublishDuringRecoveringConnects publishes into a channel with 100
@@ -240,7 +264,7 @@ func BenchmarkPublishDuringRecoveringConnects(b *testing.B) {
 				transport := newTestTransport(func() {})
 				transport.sink = nil
 				ctx := SetCredentials(context.Background(), &Credentials{UserID: "connecting"})
-				c, err := newClient(ctx, n, transport)
+				c, err := newClient(b, ctx, n, transport)
 				if err != nil {
 					panic(err)
 				}
@@ -345,7 +369,7 @@ func BenchmarkClientSubscribeRecoveringDuringPublish(b *testing.B) {
 		}
 		// The next subscribe recovers from the latest offset: no history to read
 		// beyond what came meanwhile.
-		sp, err := n.streamTop(ch, 0)
+		sp, err := n.streamTop(ch, 0, 0)
 		if err != nil {
 			b.Fatal(err)
 		}

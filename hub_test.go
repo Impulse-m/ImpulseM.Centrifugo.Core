@@ -170,9 +170,7 @@ func TestHub(t *testing.T) {
 	require.NoError(t, err)
 
 	h := newHub(nil, m, 0)
-	clientNode := defaultTestNode()
-	defer func() { _ = clientNode.Shutdown(context.Background()) }()
-	c, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+	c, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 	require.NoError(t, err)
 	c.storeUser("test")
 	removed := h.remove(c)
@@ -415,7 +413,7 @@ func TestHubOperationsWithSessionID(t *testing.T) {
 	transport.setProtocolVersion(ProtocolVersion2)
 	ctx := context.Background()
 	newCtx := SetCredentials(ctx, &Credentials{UserID: "12"})
-	client, _ := newClient(newCtx, n, transport)
+	client, _ := newClient(t, newCtx, n, transport)
 	connectClientV2(t, client)
 
 	transport2 := newTestTransport(func() {})
@@ -423,7 +421,7 @@ func TestHubOperationsWithSessionID(t *testing.T) {
 	transport2.setProtocolVersion(ProtocolVersion2)
 	ctx2 := context.Background()
 	newCtx2 := SetCredentials(ctx2, &Credentials{UserID: "12"})
-	clientToKeep, _ := newClient(newCtx2, n, transport2)
+	clientToKeep, _ := newClient(t, newCtx2, n, transport2)
 	connectClientV2(t, clientToKeep)
 
 	require.Len(t, n.hub.UserConnections("12"), 2)
@@ -964,6 +962,24 @@ func TestCreateFossilDelta_JSONInvalidUTF8(t *testing.T) {
 	}
 }
 
+// enablePushJoinLeave turns on join/leave pushes for an existing subscription,
+// in the client's channel flags and in the hub.
+func enablePushJoinLeave(t testing.TB, n *Node, c *Client, ch string) {
+	c.mu.Lock()
+	chCtx := c.channels[ch]
+	chCtx.flags |= flagPushJoinLeave
+	c.channels[ch] = chCtx
+	c.mu.Unlock()
+	s := n.hub.subShards[index(ch, numHubShards)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub, ok := s.subs[ch][c.ID()]
+	require.True(t, ok)
+	sub.pushJoinLeave = true
+	s.subs[ch][c.ID()] = sub
+	s.setJoinLeaveSub(ch, c.ID(), sub)
+}
+
 func TestHubBroadcastJoin(t *testing.T) {
 	t.Parallel()
 	tcs := []struct {
@@ -990,9 +1006,7 @@ func TestHubBroadcastJoin(t *testing.T) {
 			transport.setProtocolVersion(tc.protocolVersion)
 			transport.setUnidirectional(tc.uni)
 			c := newTestSubscribedClientWithTransport(t, ctx, n, transport, "42", "test_channel")
-			chCtx := c.channels["test_channel"]
-			chCtx.flags |= flagPushJoinLeave
-			c.channels["test_channel"] = chCtx
+			enablePushJoinLeave(t, n, c, "test_channel")
 
 			// Broadcast to not existed channel.
 			err := n.hub.broadcastJoin("not_test_channel", &ClientInfo{ClientID: "broadcast_client"}, ChannelBatchConfig{})
@@ -1014,6 +1028,68 @@ func TestHubBroadcastJoin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Join/leave are broadcast to the subscriptions with pushJoinLeave only: the
+// hub keeps them apart (subShard.joinLeaveSubs) through resubscribes and
+// removals, stale ones included.
+func TestHubJoinLeaveSubs(t *testing.T) {
+	t.Parallel()
+	n := defaultTestNode()
+	defer func() { _ = n.Shutdown(context.Background()) }()
+
+	const ch = "join_leave_subs"
+	s := n.hub.subShards[index(ch, numHubShards)]
+	receivers := func() int {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.joinLeaveSubs[ch])
+	}
+	hasChannel := func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		_, ok := s.joinLeaveSubs[ch]
+		return ok
+	}
+
+	c1 := newTestClient(t, n, "1")
+	c2 := newTestClient(t, n, "2")
+	_, _, err := n.hub.addSub(ch, subInfo{client: c1, subGen: 1, pushJoinLeave: true})
+	require.NoError(t, err)
+	_, _, err = n.hub.addSub(ch, subInfo{client: c2, subGen: 1})
+	require.NoError(t, err)
+	require.Equal(t, 1, receivers())
+
+	// A resubscribe without join/leave pushes takes the receiver out.
+	_, _, err = n.hub.addSub(ch, subInfo{client: c1, subGen: 2})
+	require.NoError(t, err)
+	require.Equal(t, 0, receivers())
+	require.False(t, hasChannel())
+
+	_, _, err = n.hub.addSub(ch, subInfo{client: c1, subGen: 3, pushJoinLeave: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, receivers())
+
+	// A stale removal keeps the newer subscription a receiver.
+	n.hub.removeSub(ch, c1, 2)
+	require.Equal(t, 1, receivers())
+
+	// A server tags filter update keeps the receiver's copy the same as its
+	// entry in subs.
+	tf := &tagsFilter{hash: [32]byte{1}}
+	found, changed, _ := n.hub.updateServerTagsFilter(ch, c1.ID(), 3, tf)
+	require.True(t, found)
+	require.True(t, changed)
+	s.mu.RLock()
+	entry, receiver := s.subs[ch][c1.ID()], s.joinLeaveSubs[ch][c1.ID()]
+	s.mu.RUnlock()
+	require.True(t, entry == receiver, "receiver copy differs from its entry in subs")
+
+	n.hub.removeSub(ch, c1, 3)
+	require.Equal(t, 0, receivers())
+	require.False(t, hasChannel())
+	n.hub.removeSub(ch, c2, 1)
+	require.Equal(t, 0, n.hub.NumSubscribers(ch))
 }
 
 func TestHubBroadcastLeave(t *testing.T) {
@@ -1042,9 +1118,7 @@ func TestHubBroadcastLeave(t *testing.T) {
 			transport.setProtocolVersion(tc.protocolVersion)
 			transport.setUnidirectional(tc.uni)
 			c := newTestSubscribedClientWithTransport(t, ctx, n, transport, "42", "test_channel")
-			chCtx := c.channels["test_channel"]
-			chCtx.flags |= flagPushJoinLeave
-			c.channels["test_channel"] = chCtx
+			enablePushJoinLeave(t, n, c, "test_channel")
 
 			// Broadcast to not existed channel.
 			err := n.hub.broadcastLeave("not_test_channel", &ClientInfo{ClientID: "broadcast_client"}, ChannelBatchConfig{})
@@ -1078,9 +1152,7 @@ func TestHubShutdown(t *testing.T) {
 	err = h.shutdown(context.Background())
 	require.NoError(t, err)
 	h = newHub(nil, m, 0)
-	clientNode := defaultTestNode()
-	defer func() { _ = clientNode.Shutdown(context.Background()) }()
-	c, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+	c, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 	require.NoError(t, err)
 	h.add(c)
 
@@ -1100,9 +1172,7 @@ func TestHubSubscriptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	h := newHub(nil, m, 0)
-	clientNode := defaultTestNode()
-	defer func() { _ = clientNode.Shutdown(context.Background()) }()
-	c, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+	c, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 	require.NoError(t, err)
 
 	_, _, _ = h.addSub("test1", subInfo{client: c, deltaType: ""})
@@ -1148,9 +1218,7 @@ func TestUserConnections(t *testing.T) {
 	})
 	require.NoError(t, err)
 	h := newHub(nil, m, 0)
-	clientNode := defaultTestNode()
-	defer func() { _ = clientNode.Shutdown(context.Background()) }()
-	c, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+	c, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 	require.NoError(t, err)
 	h.add(c)
 
@@ -1173,7 +1241,7 @@ func TestHubSharding(t *testing.T) {
 
 	for j := 0; j < 2; j++ { // two connections from the same user.
 		for i := 0; i < numUsers; i++ {
-			c, err := newClient(context.Background(), n, newTestTransport(func() {}))
+			c, err := newClient(t, context.Background(), n, newTestTransport(func() {}))
 			require.NoError(t, err)
 			c.storeUser(strconv.Itoa(i))
 			require.NoError(t, err)
@@ -1371,7 +1439,7 @@ func TestHubBroadcastInappropriateProtocol_Join(t *testing.T) {
 
 	n.OnConnect(func(client *Client) {
 		client.OnSubscribe(func(event SubscribeEvent, cb SubscribeCallback) {
-			cb(SubscribeReply{}, nil)
+			cb(SubscribeReply{Options: SubscribeOptions{PushJoinLeave: true}}, nil)
 		})
 	})
 
@@ -1401,7 +1469,7 @@ func TestHubBroadcastInappropriateProtocol_Leave(t *testing.T) {
 
 	n.OnConnect(func(client *Client) {
 		client.OnSubscribe(func(event SubscribeEvent, cb SubscribeCallback) {
-			cb(SubscribeReply{}, nil)
+			cb(SubscribeReply{Options: SubscribeOptions{PushJoinLeave: true}}, nil)
 		})
 	})
 
@@ -1608,7 +1676,7 @@ func TestSubIDUniquenessAcrossShards(t *testing.T) {
 	defer func() { _ = clientNode.Shutdown(context.Background()) }()
 	clients := make([]*Client, 0)
 	for i := 0; i < 10; i++ {
-		c, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+		c, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 		require.NoError(t, err)
 		clients = append(clients, c)
 	}
@@ -1692,9 +1760,7 @@ func TestSubIDShardDistribution(t *testing.T) {
 	// We'll create enough channels to test multiple IDs per shard
 	channelsPerShard := 3
 
-	clientNode := defaultTestNode()
-	defer func() { _ = clientNode.Shutdown(context.Background()) }()
-	client, err := newClient(context.Background(), clientNode, newTestTransport(func() {}))
+	client, err := newClient(t, context.Background(), defaultTestNodeT(t), newTestTransport(func() {}))
 	require.NoError(t, err)
 
 	// Track IDs by shard index
@@ -2375,16 +2441,18 @@ func TestCompressedJoinMessages(t *testing.T) {
 
 	// Add subscription WITHOUT useID
 	_, isNew1, err := n.hub.addSub(channel, subInfo{
-		client: clientWithoutID,
-		useID:  false, // Important: useID = false
+		client:        clientWithoutID,
+		useID:         false, // Important: useID = false
+		pushJoinLeave: true,
 	})
 	require.NoError(t, err)
 	require.True(t, isNew1)
 
 	// Add subscription WITH useID to same channel
 	_, isNew2, err := n.hub.addSub(channel, subInfo{
-		client: clientWithID,
-		useID:  true, // Important: useID = true
+		client:        clientWithID,
+		useID:         true, // Important: useID = true
+		pushJoinLeave: true,
 	})
 	require.NoError(t, err)
 	require.False(t, isNew2) // Channel already exists
@@ -2490,16 +2558,18 @@ func TestCompressedLeaveMessages(t *testing.T) {
 
 	// Add subscription WITHOUT useID
 	_, isNew1, err := n.hub.addSub(channel, subInfo{
-		client: clientWithoutID,
-		useID:  false, // Important: useID = false
+		client:        clientWithoutID,
+		useID:         false, // Important: useID = false
+		pushJoinLeave: true,
 	})
 	require.NoError(t, err)
 	require.True(t, isNew1)
 
 	// Add subscription WITH useID to same channel
 	_, isNew2, err := n.hub.addSub(channel, subInfo{
-		client: clientWithID,
-		useID:  true, // Important: useID = true
+		client:        clientWithID,
+		useID:         true, // Important: useID = true
+		pushJoinLeave: true,
 	})
 	require.NoError(t, err)
 	require.False(t, isNew2) // Channel already exists
@@ -2647,7 +2717,7 @@ func TestSubShard_UpdateServerTagsFilter_NotFound(t *testing.T) {
 	// both "channel not in subs" and "client not in chSubs" — distinguishing
 	// them externally requires no extra assertion; the branch is what we want.
 	client := newTestSubscribedClientV2(t, node, "u-tags", "test-tags-channel")
-	t.Cleanup(func() { _ = client.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = client.close(DisconnectForceNoReconnect) })
 
 	client.mu.RLock()
 	subGen := client.channels["test-tags-channel"].subGen
@@ -2682,7 +2752,7 @@ func TestSubShard_UpdateServerTagsFilter_GenMismatch(t *testing.T) {
 	defer func() { _ = node.Shutdown(context.Background()) }()
 
 	client := newTestSubscribedClientV2(t, node, "u-tags", "test-tags-channel")
-	t.Cleanup(func() { _ = client.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = client.close(DisconnectForceNoReconnect) })
 
 	client.mu.RLock()
 	subGen := client.channels["test-tags-channel"].subGen
@@ -2716,7 +2786,7 @@ func TestHubSubscribe_ClientIDFilter(t *testing.T) {
 
 	c1 := newTestConnectedClientV2(t, node, "u-multi")
 	c2 := newTestConnectedClientV2(t, node, "u-multi")
-	t.Cleanup(func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
 
 	// Subscribe only c1 by clientID.
 	err := node.Subscribe("u-multi", "ch-1", WithSubscribeClient(c1.uid))
@@ -2740,7 +2810,7 @@ func TestHubRefresh_ClientIDFilter(t *testing.T) {
 
 	c1 := newTestConnectedClientV2(t, node, "u-refresh")
 	c2 := newTestConnectedClientV2(t, node, "u-refresh")
-	t.Cleanup(func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
 
 	// Refresh only c1 by clientID.
 	err := node.Refresh("u-refresh", WithRefreshClient(c1.uid))
@@ -2797,7 +2867,7 @@ func TestHubUnsubscribe_LabelFilter(t *testing.T) {
 	c2 := newTestSubscribedClientV2(t, node, "u-lf-u", "ch")
 	c1.labels = map[string]string{"tier": "premium"}
 	c2.labels = map[string]string{"tier": "free"}
-	t.Cleanup(func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
 
 	err := node.Unsubscribe("u-lf-u", "ch", WithUnsubscribeLabelFilter(labelFilterEQ("tier", "premium")))
 	require.NoError(t, err)
@@ -2815,7 +2885,7 @@ func TestHubSubscribe_LabelFilter(t *testing.T) {
 	c2 := newTestConnectedClientV2(t, node, "u-lf-s")
 	c1.labels = map[string]string{"region": "us-east"}
 	c2.labels = map[string]string{"region": "eu-west"}
-	t.Cleanup(func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
 
 	err := node.Subscribe("u-lf-s", "ch-only-us", WithSubscribeLabelFilter(labelFilterEQ("region", "us-east")))
 	require.NoError(t, err)
@@ -2833,7 +2903,7 @@ func TestHubRefresh_LabelFilter(t *testing.T) {
 	c2 := newTestConnectedClientV2(t, node, "u-lf-r")
 	c1.labels = map[string]string{"tier": "premium"}
 	c2.labels = map[string]string{"tier": "free"}
-	t.Cleanup(func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c1.close(DisconnectForceNoReconnect); _ = c2.close(DisconnectForceNoReconnect) })
 
 	err := node.Refresh("u-lf-r", WithRefreshLabelFilter(labelFilterEQ("tier", "premium")))
 	require.NoError(t, err)
@@ -2848,7 +2918,7 @@ func TestHubDisconnect_LabelFilter_NoMatch(t *testing.T) {
 
 	c := newTestConnectedClientV2(t, node, "u-lf-nm")
 	c.labels = map[string]string{"region": "us-east"}
-	t.Cleanup(func() { _ = c.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c.close(DisconnectForceNoReconnect) })
 
 	err := node.Disconnect("u-lf-nm", WithDisconnectLabelFilter(labelFilterEQ("region", "ap-south")))
 	require.NoError(t, err)
@@ -2866,7 +2936,7 @@ func TestHubDisconnect_LabelFilter_NilLabels(t *testing.T) {
 
 	c := newTestConnectedClientV2(t, node, "u-lf-nil")
 	// c.labels intentionally left nil.
-	t.Cleanup(func() { _ = c.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c.close(DisconnectForceNoReconnect) })
 
 	err := node.Disconnect("u-lf-nil", WithDisconnectLabelFilter(labelFilterEQ("region", "us-east")))
 	require.NoError(t, err)
@@ -3006,7 +3076,7 @@ func TestHubConnections_NonEmpty(t *testing.T) {
 	defer func() { _ = node.Shutdown(context.Background()) }()
 
 	c := newTestConnectedClientV2(t, node, "u-conn")
-	t.Cleanup(func() { _ = c.close(DisconnectForceNoReconnect) })
+	addCleanup(t, func() { _ = c.close(DisconnectForceNoReconnect) })
 
 	conns := node.hub.Connections()
 	require.GreaterOrEqual(t, len(conns), 1)

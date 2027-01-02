@@ -318,33 +318,37 @@ func (s *presenceState) partitionKey(p int, suffix string) channelID {
 // presenceKey returns a presence key of the channel, tagged with the partition of the channel. The key
 // lives under the channel state prefix, not under the presence prefix: presence keys of channels without
 // channel state always start with prefix.presence., so no channel name can make them collide with the
-// keys of a channel with channel state.
-func (s *presenceState) presenceKey(channel string, kind string) channelID {
-	return channelID(s.partitionTags[s.partition(channel)] + "presence." + kind + "." + channel)
+// keys of a channel with channel state. The infix is the one of RedisPresenceManager.presenceKey, its leading dot is
+// already in the partition tag.
+func (s *presenceState) presenceKey(channel string, infix string) channelID {
+	return channelID(s.partitionTags[s.partition(channel)] + infix[1:] + channel)
 }
 
 func (s *presenceState) stateHashKey(channel string) channelID {
-	return s.presenceKey(channel, "data")
+	return s.presenceKey(channel, ".presence.data.")
 }
 
 func (s *presenceState) stateSetKey(channel string) channelID {
-	return s.presenceKey(channel, "expire")
+	return s.presenceKey(channel, ".presence.expire.")
 }
 
-func (s *presenceState) stateUserSetKey(channel string) channelID {
-	return s.presenceKey(channel, "user.expire")
-}
+const (
+	// presenceBaseKeys and the two argument counts are the part of the keys and arguments of the presence scripts
+	// which the state scripts share: the presence itself, without join/leave, the sweep and ordered presence.
+	presenceBaseKeys    = 4
+	presenceAddBaseArgs = 7
+	presenceRemBaseArgs = 4
+)
 
-func (s *presenceState) stateUserHashKey(channel string) channelID {
-	return s.presenceKey(channel, "user.clients")
-}
-
-// addPresence adds the client and emits the occupied event when the channel had no subscribers.
-func (s *presenceState) addPresence(sh *RedisShard, channel string, uid string, info *ClientInfo) error {
-	keys, args, err := s.manager.addPresenceScriptKeysArgs(sh, channel, uid, info)
+// addPresence adds the client and emits the occupied event when the channel had no subscribers. With emitJoin it
+// publishes a join after that if the client was not present. Channels with channel state take no part in the sweep
+// of LeaveOnExpire.
+func (s *presenceState) addPresence(ctx context.Context, sh *RedisShard, channel string, info *ClientInfo, emitJoin bool) (AddPresenceResult, error) {
+	keys, args, err := s.manager.addPresenceScriptKeysArgs(sh, channel, info.ClientID, info, false)
 	if err != nil {
-		return err
+		return AddPresenceResult{}, err
 	}
+	keys, args = keys[:presenceBaseKeys:presenceBaseKeys], args[:presenceAddBaseArgs:presenceAddBaseArgs]
 	p := s.partition(channel)
 	nowMs := time.Now().UnixMilli()
 	keys = append(
@@ -361,20 +365,31 @@ func (s *presenceState) addPresence(sh *RedisShard, channel string, uid string, 
 		strconv.FormatInt(nowMs+s.manager.config.PresenceTTL.Milliseconds(), 10),
 		strconv.Itoa(s.maxStreamLength),
 	)
-	result, err := s.addScript.Exec(context.Background(), sh.client, keys, args).AsInt64()
+	reply, err := s.addScript.Exec(ctx, sh.client, keys, args).AsIntSlice()
 	if err != nil {
-		return err
+		return AddPresenceResult{}, err
 	}
-	s.countResult(ChannelStateOccupied, result)
-	return nil
+	if len(reply) != 2 {
+		return AddPresenceResult{}, errors.New("wrong Redis reply: must have two values")
+	}
+	s.countResult(ChannelStateOccupied, reply[0])
+	if !emitJoin || reply[1] == 0 {
+		return AddPresenceResult{}, nil
+	}
+	if err := s.manager.publishEvent(ctx, s.manager.eventShard(channel), channel, presenceJoinMessage, info); err != nil {
+		return AddPresenceResult{}, err
+	}
+	return AddPresenceResult{Joined: true}, nil
 }
 
-// removePresence removes the client and arms the vacated event when the channel has no subscribers left.
-func (s *presenceState) removePresence(sh *RedisShard, channel string, clientID string, userID string) error {
-	keys, args, err := s.manager.removePresenceScriptKeysArgs(sh, channel, clientID, userID)
+// removePresence removes the client and arms the vacated event when the channel has no subscribers left. With
+// emitLeave it publishes a leave after that if the client was present.
+func (s *presenceState) removePresence(ctx context.Context, sh *RedisShard, channel string, info *ClientInfo, emitLeave bool) (RemovePresenceResult, error) {
+	keys, args, err := s.manager.removePresenceScriptKeysArgs(sh, channel, info, false)
 	if err != nil {
-		return err
+		return RemovePresenceResult{}, err
 	}
+	keys, args = keys[:presenceBaseKeys:presenceBaseKeys], args[:presenceRemBaseArgs:presenceRemBaseArgs]
 	p := s.partition(channel)
 	nowMs := time.Now().UnixMilli()
 	keys = append(
@@ -389,7 +404,17 @@ func (s *presenceState) removePresence(sh *RedisShard, channel string, clientID 
 		strconv.FormatInt(nowMs+s.vacatedEventDelay.Milliseconds(), 10),
 		s.expiredBatch,
 	)
-	return s.remScript.Exec(context.Background(), sh.client, keys, args).Error()
+	existed, err := s.remScript.Exec(ctx, sh.client, keys, args).AsInt64()
+	if err != nil {
+		return RemovePresenceResult{}, err
+	}
+	if !emitLeave || existed == 0 {
+		return RemovePresenceResult{}, nil
+	}
+	if err := s.manager.publishEvent(ctx, s.manager.eventShard(channel), channel, presenceLeaveMessage, info); err != nil {
+		return RemovePresenceResult{}, err
+	}
+	return RemovePresenceResult{Left: true}, nil
 }
 
 // checkChannels runs the sweep check of the channels of one partition, in batches of

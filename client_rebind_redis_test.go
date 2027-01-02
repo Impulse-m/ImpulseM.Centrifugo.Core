@@ -13,7 +13,7 @@ import (
 // requireRedisPresenceStats checks clients and unique users of a channel.
 func requireRedisPresenceStats(t *testing.T, pm *RedisPresenceManager, channel string, clients int, users int) {
 	t.Helper()
-	stats, err := pm.PresenceStats(channel)
+	stats, err := pm.PresenceStats(context.Background(), channel)
 	require.NoError(t, err)
 	require.Equal(t, clients, stats.NumClients)
 	require.Equal(t, users, stats.NumUsers)
@@ -47,7 +47,7 @@ func TestClientRebindRedisPresence(t *testing.T) {
 			// Presence is rewritten before Rebind returns: the old user is gone and
 			// the new one is counted, so the unique users stay at 2.
 			requireRedisPresenceStats(t, pm, "test", 2, 2)
-			presence, err := pm.Presence("test")
+			presence, err := presenceAll(pm, "test")
 			require.NoError(t, err)
 			require.Len(t, presence, 2)
 			require.Equal(t, "new", presence[old.ID()].UserID)
@@ -59,7 +59,7 @@ func TestClientRebindRedisPresence(t *testing.T) {
 			requireRedisPresenceStats(t, pm, "test", 3, 2)
 			second.Unsubscribe("test")
 			require.Eventually(t, func() bool {
-				stats, err := pm.PresenceStats("test")
+				stats, err := pm.PresenceStats(context.Background(), "test")
 				return err == nil && stats.NumClients == 2
 			}, 5*time.Second, 10*time.Millisecond)
 			requireRedisPresenceStats(t, pm, "test", 2, 2)

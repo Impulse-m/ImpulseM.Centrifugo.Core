@@ -168,6 +168,11 @@ func newTestRedisPresenceStateManagerWithShards(
 	return pm
 }
 
+// testAddClient adds a client of a user to the channel, without join.
+func testAddClient(pm PresenceManager, ch string, clientID string, userID string) error {
+	return testAddPresence(pm, ch, &ClientInfo{ClientID: clientID, UserID: userID})
+}
+
 // testOccupiedVacated adds a client, removes it and checks the occupied event and the
 // vacated event after the delay. It runs on Redis with the given hash field TTL mode.
 func testOccupiedVacated(t *testing.T, port int, hashFieldTTL bool) {
@@ -176,13 +181,13 @@ func testOccupiedVacated(t *testing.T, port int, hashFieldTTL bool) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, hashFieldTTL, port)
 
 	const ch = "occupied-vacated"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	removeAt := time.Now()
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	requireSettled(t, func() int { return len(collector.snapshot()) }, testChannelStateVacatedDelay/2)
 	require.Empty(t, eventsOfType(collector.snapshot(), ChannelStateVacated))
 
@@ -202,9 +207,9 @@ func TestRedisChannelStateOccupiedOnce(t *testing.T) {
 
 	const ch = "occupied-once"
 	addAt := time.Now()
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
-	require.NoError(t, pm.AddPresence(ch, "client-2", &ClientInfo{}))
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
+	require.NoError(t, testAddClient(pm, ch, "client-2", ""))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) >= 1
@@ -230,20 +235,20 @@ func TestRedisChannelStateResubscribeCancelsVacated(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 
 	const ch = "resubscribe"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	requireSettled(t, func() int { return len(collector.snapshot()) }, testChannelStateQuietWindow)
 
 	events := collector.snapshot()
 	require.Len(t, eventsOfType(events, ChannelStateOccupied), 1)
 	require.Empty(t, eventsOfType(events, ChannelStateVacated))
 
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
@@ -259,12 +264,12 @@ func TestRedisChannelStateNegativeDelayHasNoGrace(t *testing.T) {
 	require.Equal(t, time.Duration(0), pm.state.vacatedEventDelay)
 
 	const ch = "no-grace"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == 1
 	}, time.Second, 10*time.Millisecond)
@@ -287,19 +292,19 @@ func TestRedisChannelStateOrderPerChannel(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 
 	const ch = "order"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 1
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 2
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 3
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 4
 	}, 5*time.Second, 10*time.Millisecond)
@@ -322,7 +327,7 @@ func TestRedisChannelStateExpiredPresence(t *testing.T) {
 
 	const ch = "expired"
 	addAt := time.Now()
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
@@ -350,21 +355,21 @@ func TestRedisChannelStateStaleEntriesDoNotKeepOccupied(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), presenceTTL, false, 6379)
 
 	const ch = "stale"
-	require.NoError(t, pm.AddPresence(ch, "client-a", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-a", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	deadline := time.Now().Add(presenceTTL + presenceTTL/2)
 	for time.Now().Before(deadline) {
-		require.NoError(t, pm.AddPresence(ch, "client-c", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm, ch, "client-c", ""))
 		time.Sleep(presenceTTL / 4)
 	}
 	require.Len(t, eventsOfType(collector.snapshot(), ChannelStateOccupied), 1)
 	require.Empty(t, eventsOfType(collector.snapshot(), ChannelStateVacated))
 
 	removeAt := time.Now()
-	require.NoError(t, pm.RemovePresence(ch, "client-c", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-c", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
@@ -389,9 +394,9 @@ func TestRedisChannelStateAddAfterPresenceKeyExpired(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), state, presenceTTL, false, 6379)
 
 	const ch = "late-add"
-	require.NoError(t, pm.AddPresence(ch, "client-a", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-a", ""))
 	time.Sleep(presenceTTL + presenceTTL/3)
-	require.NoError(t, pm.AddPresence(ch, "client-b", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-b", ""))
 
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) >= 1
@@ -412,17 +417,17 @@ func TestRedisChannelStateRepeatedRemoveSendsOneVacated(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 
 	const ch = "repeated-remove"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	requireSettled(t, func() int { return len(collector.snapshot()) }, testChannelStateQuietWindow)
 	require.Len(t, eventsOfType(collector.snapshot(), ChannelStateVacated), 1)
 }
@@ -437,11 +442,11 @@ func TestRedisChannelStateDueInBothSetsSendsOneVacated(t *testing.T) {
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 
 	const ch = "due-in-both-sets"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 
 	// Both sets hold the channel with a score in the past, so the next sweep lists it in both.
 	p := pm.state.partition(ch)
@@ -482,8 +487,8 @@ func TestRedisChannelStateOverlappingSweepKeepsOccupied(t *testing.T) {
 	pm := newTestRedisPresenceStateManagerWithShards(t, node, getUniqueStatePrefix(), state, 0, false, []*RedisShard{s})
 
 	const ch = "overlapping-sweep"
-	require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
-	require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+	require.NoError(t, testAddClient(pm, ch, "client-1", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 
 	p := pm.state.partition(ch)
 	sh := pm.state.shardOf(p)
@@ -497,7 +502,7 @@ func TestRedisChannelStateOverlappingSweepKeepsOccupied(t *testing.T) {
 	require.NoError(t, err)
 	err = pm.state.checkChannels(ctx, sh, p, stale, nowMs)
 	require.NoError(t, err)
-	require.NoError(t, pm.AddPresence(ch, "client-2", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "client-2", ""))
 
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 2
@@ -528,7 +533,7 @@ func TestRedisChannelStateDisabledChannelKeysUnchanged(t *testing.T) {
 	prefix := getUniqueStatePrefix()
 	pm := newTestRedisPresenceStateManager(t, node, prefix, state, 0, false, 6379)
 
-	require.NoError(t, pm.AddPresence("plain", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "plain", "client-1", ""))
 	// The partition leases of the worker are not channel keys: only the presence keys are compared.
 	keys, err := pm.shards[0].client.Do(context.Background(), pm.shards[0].client.B().Keys().Pattern(prefix+".presence.*").Build()).AsStrSlice()
 	require.NoError(t, err)
@@ -537,7 +542,7 @@ func TestRedisChannelStateDisabledChannelKeysUnchanged(t *testing.T) {
 		prefix + ".presence.expire.plain",
 	}, keys)
 
-	require.NoError(t, pm.AddPresence("state:channel", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "state:channel", "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 1
 	}, 5*time.Second, 10*time.Millisecond)
@@ -553,7 +558,7 @@ func TestRedisChannelStateDisabledChannelKeysUnchanged(t *testing.T) {
 	node2 := testNode(t)
 	pm2 := NewTestRedisPresenceManagerWithPrefix(t, node2, getUniqueStatePrefix(), false, false, 6379)
 	require.Nil(t, pm2.state)
-	require.NoError(t, pm2.AddPresence("plain", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm2, "plain", "client-1", ""))
 }
 
 // TestRedisChannelStateTaggedChannelDoesNotShareKeys names channels without channel state with the
@@ -572,20 +577,20 @@ func TestRedisChannelStateTaggedChannelDoesNotShareKeys(t *testing.T) {
 
 	p := strconv.Itoa(pm.state.partition(ch))
 	for _, plain := range []string{"{cs" + p + "}." + ch, "channel_state.{cs" + p + "}.presence.data." + ch} {
-		require.NoError(t, pm.AddPresence(plain, "attacker", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm, plain, "attacker", ""))
 	}
-	require.NoError(t, pm.AddPresence(ch, "victim", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, ch, "victim", ""))
 
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	presence, err := pm.Presence(ch)
+	presence, err := presenceAll(pm, ch)
 	require.NoError(t, err)
 	require.Len(t, presence, 1)
 	require.Contains(t, presence, "victim")
 
-	require.NoError(t, pm.RemovePresence(ch, "victim", ""))
+	require.NoError(t, testRemovePresence(pm, ch, "victim", ""))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
@@ -635,7 +640,7 @@ func TestRedisChannelStateSharedRegistry(t *testing.T) {
 	require.Same(t, pm1.state.metrics.partitionsOwned, pm2.state.metrics.partitionsOwned)
 
 	const ch = "shared-registry"
-	require.NoError(t, pm2.AddPresence(ch, "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm2, ch, "client-1", ""))
 	require.Equal(t, 1.0, metricValue(t, pm1.state.metrics.eventsEmitted.WithLabelValues("occupied")))
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == 1
@@ -924,17 +929,251 @@ func TestRedisChannelStateCluster(t *testing.T) {
 
 	channels := []string{"cluster-a", "cluster-b", "cluster-c", "cluster-d", "cluster-e"}
 	for _, ch := range channels {
-		require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == len(channels)
 	}, 5*time.Second, 10*time.Millisecond)
 	for _, ch := range channels {
-		require.NoError(t, pm.RemovePresence(ch, "client-1", ""))
+		require.NoError(t, testRemovePresence(pm, ch, "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateVacated)) == len(channels)
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// newTestPresenceSubscriber creates a presence manager without channel state, on its own node. It delivers the join
+// and leave messages of the channels it subscribes to to h, and has shardCount shards on the Redis at port 6379.
+func newTestPresenceSubscriber(tb testing.TB, prefix string, shardCount int, h PresenceEventHandler) *RedisPresenceManager {
+	tb.Helper()
+	node, err := New(Config{LogLevel: LogLevelNone})
+	require.NoError(tb, err)
+	shards := make([]*RedisShard, 0, shardCount)
+	for range shardCount {
+		s, err := NewRedisShard(node, testSingleRedisConf(6379))
+		require.NoError(tb, err)
+		shards = append(shards, s)
+	}
+	pm, err := NewRedisPresenceManager(node, RedisPresenceManagerConfig{
+		Prefix: prefix,
+		Shards: shards,
+	})
+	require.NoError(tb, err)
+	require.NoError(tb, pm.RegisterEventHandler(h))
+	tb.Cleanup(func() {
+		_ = pm.Close(context.Background())
+		for _, s := range shards {
+			s.Close()
+		}
+	})
+	return pm
+}
+
+// TestRedisChannelStatePresenceJoinLeave checks the join and leave messages of a channel with channel state: one join
+// for the first add of a client, none for a repeated add or an add with Refresh, and one leave for the remove of a
+// present client, none for a repeated remove.
+func TestRedisChannelStatePresenceJoinLeave(t *testing.T) {
+	t.Parallel()
+	collector := &testChannelStateCollector{}
+	node := testStateNode(t)
+	prefix := getUniqueStatePrefix()
+	pm := newTestRedisPresenceStateManager(t, node, prefix, testChannelStateConfig(collector), 0, false, 6379)
+	h := &recordingPresenceHandler{}
+	sub := newTestPresenceSubscriber(t, prefix, 1, h)
+	const ch = "join-leave"
+	require.NoError(t, sub.Subscribe(ch))
+	ctx := context.Background()
+
+	info := &ClientInfo{ClientID: "client-1", UserID: "user-1"}
+	res, err := pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true})
+	require.NoError(t, err)
+	require.True(t, res.Joined)
+	requireEvents(t, h, "join:join-leave:client-1")
+
+	// A repeated add of a present client publishes nothing.
+	res, err = pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true})
+	require.NoError(t, err)
+	require.False(t, res.Joined)
+	// A refresh publishes no join, also for a client which is not present yet.
+	res, err = pm.AddPresence(ctx, ch, &ClientInfo{ClientID: "client-2", UserID: "user-2"}, AddPresenceOptions{EmitJoin: true, Refresh: true})
+	require.NoError(t, err)
+	require.False(t, res.Joined)
+	requireSettled(t, func() int { return len(h.get()) }, testChannelStateQuietWindow)
+	require.Equal(t, []string{"join:join-leave:client-1"}, h.get())
+
+	p, err := presenceAll(pm, ch)
+	require.NoError(t, err)
+	require.Len(t, p, 2)
+
+	rres, err := pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{EmitLeave: true})
+	require.NoError(t, err)
+	require.True(t, rres.Left)
+	requireEvents(t, h, "join:join-leave:client-1", "leave:join-leave:client-1")
+	// A repeated remove of a client which is gone publishes no leave.
+	rres, err = pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{EmitLeave: true})
+	require.NoError(t, err)
+	require.False(t, rres.Left)
+	requireSettled(t, func() int { return len(h.get()) }, testChannelStateQuietWindow)
+	require.Equal(t, []string{"join:join-leave:client-1", "leave:join-leave:client-1"}, h.get())
+}
+
+// TestRedisChannelStatePresenceSkipStore checks that join and leave without presence only publish: no presence is
+// stored, and the channel state of the channel does not change.
+func TestRedisChannelStatePresenceSkipStore(t *testing.T) {
+	t.Parallel()
+	collector := &testChannelStateCollector{}
+	node := testStateNode(t)
+	prefix := getUniqueStatePrefix()
+	pm := newTestRedisPresenceStateManager(t, node, prefix, testChannelStateConfig(collector), 0, false, 6379)
+	h := &recordingPresenceHandler{}
+	sub := newTestPresenceSubscriber(t, prefix, 1, h)
+	const ch = "skip-store"
+	require.NoError(t, sub.Subscribe(ch))
+	ctx := context.Background()
+
+	info := &ClientInfo{ClientID: "client-1", UserID: "user-1"}
+	res, err := pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true, SkipStore: true})
+	require.NoError(t, err)
+	require.True(t, res.Joined)
+	requireEvents(t, h, "join:skip-store:client-1")
+	// Without EmitJoin nothing is published.
+	res, err = pm.AddPresence(ctx, ch, info, AddPresenceOptions{SkipStore: true})
+	require.NoError(t, err)
+	require.False(t, res.Joined)
+
+	rres, err := pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{EmitLeave: true, SkipStore: true})
+	require.NoError(t, err)
+	require.True(t, rres.Left)
+	requireEvents(t, h, "join:skip-store:client-1", "leave:skip-store:client-1")
+	// Without EmitLeave nothing is published.
+	rres, err = pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{SkipStore: true})
+	require.NoError(t, err)
+	require.False(t, rres.Left)
+	requireSettled(t, func() int { return len(h.get()) }, testChannelStateQuietWindow)
+	require.Equal(t, []string{"join:skip-store:client-1", "leave:skip-store:client-1"}, h.get())
+
+	// Nothing is stored, and no occupied or vacated event is sent.
+	p, err := presenceAll(pm, ch)
+	require.NoError(t, err)
+	require.Empty(t, p)
+	require.Empty(t, collector.snapshot())
+}
+
+// TestRedisChannelStatePresenceJoinLeaveTwoShards runs join and leave on two shards, for channels whose presence keys
+// are on another shard than their join and leave messages.
+func TestRedisChannelStatePresenceJoinLeaveTwoShards(t *testing.T) {
+	t.Parallel()
+	collector := &testChannelStateCollector{}
+	node := testStateNode(t)
+	shards := make([]*RedisShard, 0, 2)
+	for range 2 {
+		s, err := NewRedisShard(node, testSingleRedisConf(6379))
+		require.NoError(t, err)
+		shards = append(shards, s)
+	}
+	prefix := getUniqueStatePrefix()
+	pm := newTestRedisPresenceStateManagerWithShards(t, node, prefix, testChannelStateConfig(collector), 0, false, shards)
+	waitForChannelStatePartitions(t, pm, 0)
+
+	// The presence keys of a channel are on the shard of its partition, its join and leave messages on the shard of the
+	// channel. The test takes channels where the two shards differ.
+	var channels []string
+	for i := range 64 {
+		ch := "two-shards-" + strconv.Itoa(i)
+		if pm.getShard(ch) != pm.eventShard(ch) {
+			channels = append(channels, ch)
+		}
+		if len(channels) == 4 {
+			break
+		}
+	}
+	require.Len(t, channels, 4, "channels whose shards differ are needed")
+
+	h := &recordingPresenceHandler{}
+	sub := newTestPresenceSubscriber(t, prefix, 2, h)
+	require.NoError(t, sub.Subscribe(channels...))
+	ctx := context.Background()
+
+	var want []string
+	for _, ch := range channels {
+		info := &ClientInfo{ClientID: "client-1", UserID: "user-1"}
+		res, err := pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true})
+		require.NoError(t, err)
+		require.True(t, res.Joined)
+		want = append(want, "join:"+ch+":client-1")
+		requireEvents(t, h, want...)
+
+		res, err = pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true})
+		require.NoError(t, err)
+		require.False(t, res.Joined)
+
+		rres, err := pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{EmitLeave: true})
+		require.NoError(t, err)
+		require.True(t, rres.Left)
+		want = append(want, "leave:"+ch+":client-1")
+		requireEvents(t, h, want...)
+
+		rres, err = pm.RemovePresence(ctx, ch, info, RemovePresenceOptions{EmitLeave: true})
+		require.NoError(t, err)
+		require.False(t, rres.Left)
+
+		// SkipStore publishes the join and stores nothing.
+		res, err = pm.AddPresence(ctx, ch, info, AddPresenceOptions{EmitJoin: true, SkipStore: true})
+		require.NoError(t, err)
+		require.True(t, res.Joined)
+		want = append(want, "join:"+ch+":client-1")
+		requireEvents(t, h, want...)
+		p, err := presenceAll(pm, ch)
+		require.NoError(t, err)
+		require.Empty(t, p)
+	}
+	requireSettled(t, func() int { return len(h.get()) }, testChannelStateQuietWindow)
+	require.Equal(t, want, h.get())
+}
+
+// TestRedisChannelStatePresenceOrderedRefused reads a channel with channel state in ordered mode, in a manager which
+// allows ordered presence for other channels: the read is refused with ErrorBadRequest.
+func TestRedisChannelStatePresenceOrderedRefused(t *testing.T) {
+	t.Parallel()
+	collector := &testChannelStateCollector{}
+	const stateCh = "ordered-state"
+	state := testChannelStateConfig(collector)
+	state.Enabled = func(channel string) bool {
+		return channel == stateCh
+	}
+	node := testStateNode(t)
+	s, err := NewRedisShard(node, testSingleRedisConf(6379))
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+	conf := RedisPresenceManagerConfig{
+		Prefix: getUniqueStatePrefix(),
+		Shards: []*RedisShard{s},
+	}
+	conf.LeaveOnExpire = true
+	conf.OrderedPresence = func(_ string) bool { return true }
+	conf.ChannelState = &state
+	pm, err := NewRedisPresenceManager(node, conf)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = pm.Close(context.Background())
+	})
+	require.NoError(t, pm.RegisterEventHandler(&recordingPresenceHandler{}))
+	ctx := context.Background()
+
+	require.NoError(t, testAddClient(pm, stateCh, "client-1", "user-1"))
+	const plain = "ordered-plain"
+	require.NoError(t, testAddClient(pm, plain, "client-1", "user-1"))
+
+	_, err = pm.Presence(ctx, stateCh, PresenceOptions{Ordered: true})
+	require.ErrorIs(t, err, ErrorBadRequest)
+	_, err = pm.Presence(ctx, stateCh, PresenceOptions{Ordered: true, Limit: 1})
+	require.ErrorIs(t, err, ErrorBadRequest)
+
+	// A channel without channel state is read in order.
+	res, err := pm.Presence(ctx, plain, PresenceOptions{Ordered: true})
+	require.NoError(t, err)
+	require.Len(t, res.Items, 1)
+	require.Positive(t, res.Items[0].JoinedAt)
 }
 
 // BenchmarkRedisPresenceStateAdd measures AddPresence of a channel with channel state enabled.
@@ -943,11 +1182,11 @@ func BenchmarkRedisPresenceStateAdd(b *testing.B) {
 	node := benchNode(b)
 	pm := newTestRedisPresenceStateManager(b, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 	b.SetParallelism(getBenchParallelism())
-	_ = pm.AddPresence("channel", "uid", &ClientInfo{})
+	_ = testAddClient(pm, "channel", "uid", "")
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			err := pm.AddPresence("channel", "uid", &ClientInfo{})
+			err := testAddClient(pm, "channel", "uid", "")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -967,8 +1206,8 @@ func BenchmarkRedisPresenceStateRemove(b *testing.B) {
 		for pb.Next() {
 			uid := "uid" + strconv.Itoa(i)
 			i++
-			_ = pm.AddPresence("channel", uid, &ClientInfo{})
-			err := pm.RemovePresence("channel", uid, "")
+			_ = testAddClient(pm, "channel", uid, "")
+			err := testRemovePresence(pm, "channel", uid, "")
 			if err != nil {
 				b.Fatal(err)
 			}

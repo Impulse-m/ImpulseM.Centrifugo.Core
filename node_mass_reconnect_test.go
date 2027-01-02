@@ -30,7 +30,7 @@ const (
 	// client-side check independent of whether the burst crossed a wall clock second boundary.
 	massReconnectClockMargin time.Duration = 30 * time.Second
 	// massReconnectTopCallsPerChannel bounds stream top requests during one position check round
-	// when shared position sync is enabled: one per channel plus one confirmation round.
+	// when shared position sync is enabled: one read per channel, with room for one more.
 	massReconnectTopCallsPerChannel int64 = 2
 )
 
@@ -55,7 +55,7 @@ type massReconnectBroker struct {
 	counts *massReconnectCounts
 }
 
-func (b *massReconnectBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *massReconnectBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	switch {
 	case opts.Filter.Since != nil:
 		b.counts.recovery.Add(1)
@@ -65,7 +65,7 @@ func (b *massReconnectBroker) History(ch string, opts HistoryOptions) ([]*Public
 		b.counts.other.Add(1)
 	}
 	time.Sleep(massReconnectBrokerLatency)
-	return b.MemoryBroker.History(ch, opts)
+	return b.MemoryBroker.History(ctx, ch, opts)
 }
 
 type massReconnectMode struct {
@@ -100,12 +100,12 @@ func runConcurrently(count int, fn func(i int) error) error {
 
 // massReconnectConnect creates and connects a client without using require, so it is safe to call
 // from goroutines.
-func massReconnectConnect(node *Node, userID string) (*Client, error) {
+func massReconnectConnect(tb testing.TB, node *Node, userID string) (*Client, error) {
 	ctx, cancelFn := context.WithCancel(context.Background())
 	transport := newTestTransport(cancelFn)
 	transport.setProtocolVersion(ProtocolVersion2)
 	newCtx := SetCredentials(ctx, &Credentials{UserID: userID})
-	client, err := newClient(newCtx, node, transport)
+	client, err := newClient(tb, newCtx, node, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +208,7 @@ func runMassReconnectScenario(t *testing.T, mode massReconnectMode) massReconnec
 	// Connect and subscribe all clients.
 	sessions := make([]*Client, total)
 	require.NoError(t, runConcurrently(total, func(i int) error {
-		client, err := massReconnectConnect(node, userOf(i))
+		client, err := massReconnectConnect(t, node, userOf(i))
 		if err != nil {
 			return err
 		}
@@ -250,7 +250,7 @@ func runMassReconnectScenario(t *testing.T, mode massReconnectMode) massReconnec
 	counts.reset()
 	var recovered atomic.Int64
 	require.NoError(t, runConcurrently(total, func(i int) error {
-		client, err := massReconnectConnect(node, userOf(i))
+		client, err := massReconnectConnect(t, node, userOf(i))
 		if err != nil {
 			return err
 		}

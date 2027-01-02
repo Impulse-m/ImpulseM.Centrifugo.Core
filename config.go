@@ -53,9 +53,16 @@ type MapChannelOptions struct {
 	// Zero = auto-derived (1 minute) for Recoverable/Persistent. Must be 0 for Ephemeral.
 	StreamTTL time.Duration
 	// MetaTTL sets how long stream metadata (epoch, offset) is retained.
-	// Zero = auto-derived: Recoverable: StreamTTL*10, Persistent: permanent (no expiry).
+	// Zero = auto-derived: Recoverable: the largest of StreamTTL*10, KeyTTL and an hour,
+	// Persistent: permanent (no expiry).
 	// Must be 0 for Ephemeral.
 	MetaTTL time.Duration
+	// MetaTTLInitial overrides Config.HistoryMetaTTLInitial for the channel: the
+	// TTL of its meta until its first publication. Zero = Config.HistoryMetaTTLInitial,
+	// negative = off for the channel. Must not be positive for Ephemeral, and at least 3 × Config.ClientChannelPositionCheckDelay
+	// (otherwise subscribing to the channel fails). See Config.HistoryMetaTTLInitial
+	// for what it costs recovery.
+	MetaTTLInitial time.Duration
 	// DefaultPageSize sets the default number of items per page when
 	// the client does not specify a page size. Zero means default (100).
 	DefaultPageSize int
@@ -217,6 +224,29 @@ type Config struct {
 	// When zero Centrifuge uses default 30 days which we believe is more than enough
 	// for most use cases.
 	HistoryMetaTTL time.Duration
+	// HistoryMetaTTLInitial, when set, is the TTL a stream or map meta has
+	// until its first publication: subscribing to a channel creates its meta,
+	// and without publications it lives only that long after the last read,
+	// kept alive by position checks of live subscribers. A meta created again
+	// after it expired starts with it too. The first publication switches the
+	// meta to its usual TTL (HistoryMetaTTL, or the map's meta TTL; a permanent
+	// map becomes permanent again). A shorter usual TTL wins. Supported by the
+	// memory and Redis brokers and map brokers (maps with a stream). Must be at
+	// least 3 × ClientChannelPositionCheckDelay. Zero (default) or negative:
+	// metas without publications get the usual TTL, except on channels with
+	// their own initial TTL.
+	//
+	// It bounds what subscriptions to channels nobody publishes to keep in the
+	// broker. The cost: a client that subscribed to such a channel and was
+	// offline for longer than this TTL can't recover the publications it missed,
+	// as the expired meta means the first one starts a new epoch.
+	//
+	// The meta belongs to the channel: every read of it applies the TTL its
+	// caller passes, so all subscriptions (SubscribeOptions.HistoryMetaTTLInitial)
+	// and history calls (HistoryOptions.MetaTTLInitial) of a channel should use
+	// the same value. A read with a shorter one shortens the meta, one with no
+	// initial TTL at all gives it the usual TTL.
+	HistoryMetaTTLInitial time.Duration
 	// Metrics is MetricsConfig to configure Prometheus metrics provided by Centrifuge.
 	Metrics MetricsConfig
 	// GetChannelMediumOptions is a way to provide ChannelMediumOptions for specific channel.
@@ -225,16 +255,21 @@ type Config struct {
 	GetChannelMediumOptions func(channel string) ChannelMediumOptions
 	// GetBroker when set allows returning a custom Broker to use for a specific channel. If not set
 	// then the default Node's Broker is always used for all channels. Also, Node's default Broker is
-	// always used for control channels. It's the responsibility of an application to call Broker.Run
-	// method of all brokers except the default one (called automatically inside Node.Run). Also, a
+	// always used for control channels. It's the responsibility of an application to call
+	// Broker.RegisterEventHandler(node) on all brokers except the default one (called
+	// automatically inside Node.Run). Also, a
 	// proper Broker shutdown is the responsibility of application because Node does not know about
 	// custom Broker instances. When GetBroker returns false as the second argument then Node will
 	// use the default Broker for the channel.
 	GetBroker func(channel string) (Broker, bool)
 	// GetPresenceManager when set allows returning a custom PresenceManager to use for a specific
 	// channel. If not set then the default Node's PresenceManager is always used for all channels.
-	// A proper PresenceManager shutdown is the responsibility of application because Node does not
-	// know about custom PresenceManager instances. When GetPresenceManager returns false as the second
+	// It's the responsibility of an application to call PresenceManager.RegisterEventHandler(node)
+	// on all presence managers except the default one (called automatically inside Node.Run),
+	// before Node.Run: it delivers their join/leave messages and starts their background work
+	// (with Redis: join/leave PUB/SUB and the expiry sweep). A proper PresenceManager shutdown is
+	// the responsibility of application because Node does not know about custom PresenceManager
+	// instances. When GetPresenceManager returns false as the second
 	// argument then Node will use the default PresenceManager for the channel.
 	GetPresenceManager func(channel string) (PresenceManager, bool)
 	// Tell Centrifuge how to transform connect error codes to disconnect objects for unidirectional
@@ -249,6 +284,12 @@ type Config struct {
 	// not set then no batching is used on per-channel level. This function may be called in the hot
 	// broadcast path, so must be fast. This is an EXPERIMENTAL feature.
 	GetChannelBatchConfig func(channel string) ChannelBatchConfig
+	// GetInsufficientStateMaxDelay returns up to how long a subscription with
+	// positioning which lost publications may wait before the client is told, to
+	// spread the load of many clients resubscribing or reconnecting at once. The
+	// delay is random. The subscription gets no publications meanwhile, the client
+	// recovers them afterwards. Nil or zero: told at once.
+	GetInsufficientStateMaxDelay func(channel string) time.Duration
 	// DictionaryCompression enables connection-level frame compression against a
 	// shared dictionary. Nil - the default - disables it entirely: nothing is
 	// allocated and no compression code path is entered.
@@ -451,6 +492,14 @@ type MetricsConfig struct {
 	// EnableRecoveredPublicationsHistogram enables histogram tracking of number of publications
 	// recovered during subscription successful recovery operations.
 	EnableRecoveredPublicationsHistogram bool
+	// EnablePublicationWriteLagHistogram enables the transport_publication_write_lag_seconds
+	// histogram: the time from Publication.Time, set when the publication is published to the
+	// Broker, to the end of writing it to a client's transport (handing it to the connection,
+	// not its delivery to the client). It is observed for every publication broadcast through
+	// the hub and written to every connection, so it costs per message per connection. Recovered
+	// publications and keyed (shared poll) channels are not observed. Publication.Time is set by
+	// the node which published, so the lag includes the clock difference between nodes.
+	EnablePublicationWriteLagHistogram bool
 	// ExposeTransportAcceptProtocol enables exposing in labels the accept protocol used by client's transport.
 	// If not enabled - empty string will be used as a label value.
 	ExposeTransportAcceptProtocol bool

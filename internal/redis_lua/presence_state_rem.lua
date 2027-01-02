@@ -14,6 +14,7 @@
 -- ARGV[6] - now in seconds
 -- ARGV[7] - fire at in milliseconds of the vacated event
 -- ARGV[8] - expired entries removed per call
+-- Returns 1 when the client was present, 0 otherwise.
 
 -- Only a client that was in the hash arms the vacated event: a repeated remove must not send another one.
 local existed = redis.call("hexists", KEYS[2], ARGV[1]) == 1
@@ -64,4 +65,4 @@ end
 if more and redis.call("hlen", KEYS[2]) > 0 then
     redis.call("zadd", KEYS[6], tonumber(ARGV[6]) * 1000, ARGV[5])
 end
-return 0
+return existed and 1 or 0

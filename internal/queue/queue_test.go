@@ -5,7 +5,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/centrifugal/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,6 +165,23 @@ func TestQueueAddConsume(t *testing.T) {
 	require.Equal(t, 0, q.Size())
 	require.Equal(t, initialCapacity, q.Cap())
 	require.Equal(t, 0, q.Len())
+}
+
+// Remove must not keep a removed item in its slot: it would stay
+// referenced until the slot is reused or the queue resized, as
+// RemoveMany and RemoveManyInto already prevent.
+func TestQueueRemoveClearsSlot(t *testing.T) {
+	q := New(initialCapacity)
+	q.Add(Item{Channel: "a", Data: []byte("1")})
+	q.Add(Item{Channel: "b", Data: []byte("2")})
+	for range 2 {
+		_, ok := q.Remove()
+		require.True(t, ok)
+	}
+	require.Equal(t, initialCapacity, len(q.nodes))
+	for i, item := range q.nodes {
+		require.Equal(t, Item{}, item, "slot %d still holds a removed item", i)
+	}
 }
 
 func TestQueueAddConsumeInBatch(t *testing.T) {
@@ -895,4 +914,41 @@ func TestQueueRemoveManyIntoShrinkEmpty(t *testing.T) {
 	n, ok := q.RemoveManyIntoShrink(buf, 4)
 	require.False(t, ok)
 	require.Equal(t, 0, n)
+}
+
+// TestItemPubTimeInPadding checks that PubTime does not make Item larger: a
+// connection's queue holds an Item per message, also with the metric disabled.
+func TestItemPubTimeInPadding(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("the padding fits PubTime on 64-bit platforms only")
+	}
+	type itemWithoutPubTime struct {
+		Data      []byte
+		Channel   string
+		Key       string
+		FrameType protocol.FrameType
+	}
+	require.Equal(t, unsafe.Sizeof(itemWithoutPubTime{}), unsafe.Sizeof(Item{}))
+}
+
+func TestItemPubTimeLag(t *testing.T) {
+	const wrap = int64(1) << 32
+	base := 400 * wrap // Low 32 bits are zero here.
+	day := (24 * time.Hour).Milliseconds()
+	for _, tc := range []struct {
+		name         string
+		pubTime, now int64
+	}{
+		{"same time", base + 1000, base + 1000},
+		{"lag", base + 1000, base + 1250},
+		{"publication time ahead", base + 1250, base + 1000},
+		{"low bits wrap between", base - 100, base + 150},
+		{"ahead over the wrap", base + 150, base - 100},
+		{"days", base + 1000, base + 1000 + 20*day},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := Item{PubTime: uint32(tc.pubTime)}
+			require.Equal(t, tc.now-tc.pubTime, item.PubTimeLag(tc.now))
+		})
+	}
 }

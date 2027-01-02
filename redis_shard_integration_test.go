@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,7 +85,12 @@ type testTCPProxy struct {
 
 func startTestTCPProxy(tb testing.TB, upstream string) *testTCPProxy {
 	tb.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return startTestTCPProxyAt(tb, "127.0.0.1:0", upstream)
+}
+
+func startTestTCPProxyAt(tb testing.TB, addr string, upstream string) *testTCPProxy {
+	tb.Helper()
+	ln, err := net.Listen("tcp", addr)
 	require.NoError(tb, err)
 	p := &testTCPProxy{ln: ln, upstream: upstream}
 	go func() {
@@ -168,17 +174,17 @@ func TestRedisShardAuthCredentialsRefreshAfter(t *testing.T) {
 // keeps retrying against the dead address and does not return.
 func TestRedisShardReadFailsFastDuringOutage(t *testing.T) {
 	proxy := startTestTCPProxy(t, "127.0.0.1:6379")
-	t.Cleanup(proxy.stop)
+	addCleanup(t, proxy.stop)
 
 	node := testNode(t)
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 	s, err := NewRedisShard(node, RedisShardConfig{
 		Address:        proxy.addr(),
 		IOTimeout:      time.Second,
 		ConnectTimeout: time.Second,
 	})
 	require.NoError(t, err)
-	t.Cleanup(s.Close)
+	addCleanup(t, s.Close)
 
 	// Sanity: reads work through the proxy (rueidis.Nil for a missing key
 	// is a server reply, i.e. success at the transport level).
@@ -203,4 +209,94 @@ func TestRedisShardReadFailsFastDuringOutage(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("read-only command did not return within 5s during Redis outage — client-level retries are hiding the failure")
 	}
+}
+
+// TestNewRedisShardStartupWaitTimeoutWaitsForRedis: Redis which becomes
+// reachable during StartupWaitTimeout is connected to.
+func TestNewRedisShardStartupWaitTimeoutWaitsForRedis(t *testing.T) {
+	addr := unusedTCPAddr(t)
+	type result struct {
+		shard *RedisShard
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		shard, err := NewRedisShard(nil, RedisShardConfig{
+			Address:            addr,
+			StartupWaitTimeout: 30 * time.Second,
+		})
+		done <- result{shard: shard, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		t.Fatalf("NewRedisShard returned while Redis is unreachable: %v", res.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	proxy := startTestTCPProxyAt(t, addr, "127.0.0.1:6379")
+	addCleanup(t, proxy.stop)
+
+	res := <-done
+	require.NoError(t, res.err)
+	addCleanup(t, res.shard.Close)
+	require.NoError(t, res.shard.client.Do(context.Background(), res.shard.client.B().Ping().Build()).Error())
+}
+
+// TestNewRedisShardStartupWaitTimeoutDoesNotWaitOnRedisError: a database
+// Redis does not have is a configuration error, returned without waiting for
+// the timeout.
+func TestNewRedisShardStartupWaitTimeoutDoesNotWaitOnRedisError(t *testing.T) {
+	started := time.Now()
+	_, err := NewRedisShard(nil, RedisShardConfig{
+		Address:            "127.0.0.1:6379",
+		DB:                 1 << 20,
+		StartupWaitTimeout: 30 * time.Second,
+	})
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 5*time.Second)
+}
+
+// TestRedisShardCloseClosesReplicaClient: Close closes the replica client
+// along with the main one.
+func TestRedisShardCloseClosesReplicaClient(t *testing.T) {
+	shard, err := NewRedisShard(nil, RedisShardConfig{
+		SentinelAddresses:    []string{"127.0.0.1:26379"},
+		SentinelMasterName:   "mymaster",
+		ReplicaClientEnabled: true,
+		// Sentinel learns about replicas from the master some time after it
+		// starts: wait for them instead of failing right away.
+		StartupWaitTimeout: 10 * time.Second,
+	})
+	require.NoError(t, err)
+	addCleanup(t, shard.Close)
+	require.NotNil(t, shard.replicaClient)
+	ping := func(client rueidis.Client) error {
+		return client.Do(context.Background(), client.B().Ping().Build()).Error()
+	}
+	require.NoError(t, ping(shard.replicaClient))
+
+	shard.Close()
+
+	require.ErrorIs(t, ping(shard.client), rueidis.ErrClosing)
+	require.ErrorIs(t, ping(shard.replicaClient), rueidis.ErrClosing)
+}
+
+// TestNewRedisShardClosesClientOnError: NewRedisShard which fails after it
+// connected leaves no connection behind.
+func TestNewRedisShardClosesClientOnError(t *testing.T) {
+	clientName := "centrifuge-test-closes-client-on-error"
+	_, err := NewRedisShard(nil, RedisShardConfig{
+		Address:    "redis://127.0.0.1:6379?replica_client_enabled=true",
+		ClientName: clientName,
+	})
+	require.ErrorContains(t, err, "replica client may be enabled only in cluster and sentinel mode")
+
+	shard, err := NewRedisShard(nil, RedisShardConfig{Address: "127.0.0.1:6379"})
+	require.NoError(t, err)
+	addCleanup(t, shard.Close)
+	require.Eventually(t, func() bool {
+		clients, err := shard.client.Do(context.Background(), shard.client.B().ClientList().Build()).ToString()
+		require.NoError(t, err)
+		return !strings.Contains(clients, "name="+clientName)
+	}, 5*time.Second, 10*time.Millisecond)
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/centrifugal/centrifuge/internal/controlpb"
@@ -85,6 +86,21 @@ type Node struct {
 	surveyMu       sync.RWMutex
 	surveyID       uint64
 
+	// lineages are the Redis lineages of this node's brokers (see
+	// redis_lineage.go).
+	lineages sync.Map
+	// lineageLeft are the lineage tokens this node saw replaced, shared by its
+	// lineages and passed to other nodes with the node info.
+	lineageLeft *lineageLeftTokens
+	// lineagePeers is closed once this node heard from another node (or found
+	// none in time): a restarted node learns the replaced tokens of the others
+	// before trusting a lineage.
+	lineagePeers     chan struct{}
+	lineagePeersOnce sync.Once
+	// lineagePeersFrom: Unix nanoseconds since which this node can hear from
+	// other nodes (its control handler registered in Run), 0 before.
+	lineagePeersFrom atomic.Int64
+
 	notificationHandler NotificationHandler
 	nodeInfoSendHandler NodeInfoSendHandler
 
@@ -96,6 +112,13 @@ type Node struct {
 	// different lock shards), a data race.
 	mediums     map[int]map[string]*channelMedium
 	mediumLocks map[int]*sync.Mutex // Sharded locks for mediums map.
+	// gapRepairSlots bounds the gap repair reads in flight on the node: when many
+	// channels see gaps at once (a PUB/SUB reconnect) the broker gets them a few
+	// at a time, and the ones waiting too long give up.
+	gapRepairSlots chan struct{}
+	// positionRecheckPause calls the function given after the pause of a position
+	// recheck, see position_recheck.go. Tests replace it to end the pause themselves.
+	positionRecheckPause func(func())
 
 	timerScheduler TimerScheduler
 
@@ -106,6 +129,7 @@ type Node struct {
 
 	// Singleflight groups belong to the node, so nodes in one process never share results.
 	presenceGroup      singleflight.Group
+	presencePageGroup  singleflight.Group
 	presenceStatsGroup singleflight.Group
 	historyGroup       singleflight.Group
 	mapStateGroup      singleflight.Group
@@ -117,6 +141,7 @@ const (
 	numSubLocks            = 16384
 	numMediumLocks         = 16384
 	numSubDissolverWorkers = 64
+	numGapRepairSlots      = 128
 )
 
 // TransportAcceptedLabels contains labels for transport connection metrics.
@@ -160,6 +185,9 @@ func New(c Config) (*Node, error) {
 	}
 	if c.HistoryMetaTTL == 0 {
 		c.HistoryMetaTTL = 30 * 24 * time.Hour // 30 days by default.
+	}
+	if err := checkMetaTTLInitial("HistoryMetaTTLInitial", c.HistoryMetaTTLInitial, c); err != nil {
+		return nil, err
 	}
 
 	uidObj, err := uuid.NewRandom()
@@ -209,9 +237,14 @@ func New(c Config) (*Node, error) {
 		subDissolver:   dissolve.New(numSubDissolverWorkers),
 		nowTimeGetter:  nowtime.Get,
 		surveyRegistry: make(map[uint64]chan survey),
+		lineageLeft:    newLineageLeftTokens(),
+		lineagePeers:   make(chan struct{}),
 		mediums:        mediums,
 		mediumLocks:    mediumLocks,
+		gapRepairSlots: make(chan struct{}, numGapRepairSlots),
 		timerScheduler: c.ClientTimerScheduler,
+
+		positionRecheckPause: func(f func()) { time.AfterFunc(positionRecheckDelay, f) },
 	}
 	n.emulationSurveyHandler = newEmulationSurveyHandler(n)
 	n.keyedManager = newKeyedManager(n)
@@ -295,7 +328,9 @@ func (n *Node) SetBroker(b Broker) {
 	}
 }
 
-// SetPresenceManager allows setting PresenceManager to use.
+// SetPresenceManager allows setting PresenceManager to use. The PresenceManager
+// also publishes and delivers join/leave messages: with none set (nil), there
+// is no presence and no join/leave.
 func (n *Node) SetPresenceManager(m PresenceManager) {
 	n.presenceManager = m
 }
@@ -336,11 +371,17 @@ func (n *Node) Run() error {
 			return err
 		}
 	}
-	if err := n.broker.RegisterBrokerEventHandler(n); err != nil {
+	n.lineagePeersFrom.Store(time.Now().UnixNano())
+	if err := n.broker.RegisterEventHandler(n); err != nil {
 		return err
 	}
 	if n.mapBroker != nil {
 		if err := n.mapBroker.RegisterEventHandler(n); err != nil {
+			return err
+		}
+	}
+	if n.presenceManager != nil {
+		if err := n.presenceManager.RegisterEventHandler(n); err != nil {
 			return err
 		}
 	}
@@ -683,7 +724,9 @@ func (n *Node) Survey(ctx context.Context, op string, data []byte, toNodeID stri
 		Op:   op,
 		Data: data,
 	}
-	surveyChan := make(chan survey, numNodes)
+	// One more than the nodes known: the local reply is sent before the reader
+	// starts, and a node not registered yet knows no node at all.
+	surveyChan := make(chan survey, numNodes+1)
 	n.surveyRegistry[surveyRequest.Id] = surveyChan
 	n.surveyMu.Unlock()
 
@@ -929,7 +972,7 @@ func (n *Node) publish(ch string, data []byte, opts ...PublishOption) (PublishRe
 		opt(pubOpts)
 	}
 	n.metrics.incMessagesSent("publication", ch)
-	result, err := n.getBroker(ch).Publish(ch, data, *pubOpts)
+	result, err := n.getBroker(ch).Publish(context.Background(), ch, data, *pubOpts)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -969,20 +1012,6 @@ type PublishResult struct {
 // be an empty struct (i.e. PublishResult.Offset will be zero).
 func (n *Node) Publish(channel string, data []byte, opts ...PublishOption) (PublishResult, error) {
 	return n.publish(channel, data, opts...)
-}
-
-// publishJoin allows publishing join message into channel when someone subscribes on it
-// or leave message when someone unsubscribes from channel.
-func (n *Node) publishJoin(ch string, info *ClientInfo) error {
-	n.metrics.incMessagesSent("join", ch)
-	return n.getBroker(ch).PublishJoin(ch, info)
-}
-
-// publishLeave allows publishing join message into channel when someone subscribes on it
-// or leave message when someone unsubscribes from channel.
-func (n *Node) publishLeave(ch string, info *ClientInfo) error {
-	n.metrics.incMessagesSent("leave", ch)
-	return n.getBroker(ch).PublishLeave(ch, info)
 }
 
 var errNotificationHandlerNotRegistered = errors.New("notification handler not registered")
@@ -1054,6 +1083,14 @@ func (n *Node) pubNode(nodeID string) error {
 		reply := n.nodeInfoSendHandler()
 		data = reply.Data
 	}
+	leftTokens, leftAt := n.lineageLeft.recent(lineageLeftExchanged, time.Now().Add(-lineageLeftExchangeWindow).Unix())
+	var lineageLeft []*controlpb.LineageToken
+	if len(leftTokens) > 0 {
+		lineageLeft = make([]*controlpb.LineageToken, len(leftTokens))
+		for i, tok := range leftTokens {
+			lineageLeft[i] = &controlpb.LineageToken{Token: tok, ReplacedAt: leftAt[i]}
+		}
+	}
 	n.mu.RLock()
 	node := &controlpb.Node{
 		Uid:         n.uid,
@@ -1065,6 +1102,7 @@ func (n *Node) pubNode(nodeID string) error {
 		NumSubs:     uint32(n.hub.NumSubscriptions()),
 		Uptime:      uint32(time.Now().Unix() - n.startedAt),
 		Data:        data,
+		LineageLeft: lineageLeft,
 	}
 
 	n.metricsMu.Lock()
@@ -1271,7 +1309,7 @@ func (n *Node) addSubscription(ch string, sub subInfo) (int64, error) {
 	mu := n.subLock(ch)
 	mu.Lock()
 	defer mu.Unlock()
-	chanID, first, err := n.hub.addSub(ch, sub)
+	res, err := n.hub.addSubscriber(ch, sub)
 	if err != nil {
 		return 0, err
 	}
@@ -1281,12 +1319,9 @@ func (n *Node) addSubscription(ch string, sub subInfo) (int64, error) {
 	// one.
 	acceptedLabels := []string{sub.client.metricName, n.metrics.getChannelNamespaceLabel(ch)}
 	n.metrics.subscriptionsAccepted.WithLabelValues(n.metrics.appendClientLabels(acceptedLabels, sub.client)...).Inc()
-	if first {
-		createdMedium, err := n.ensureChannelMedium(ch, sub.isMap)
-		if err != nil {
-			n.rollbackSub(ch, sub)
-			return 0, err
-		}
+	var createdMedium *channelMedium
+	if res.first {
+		createdMedium = n.ensureChannelMedium(ch, sub.isMap)
 
 		// Subscribe to appropriate broker based on subscription type.
 		if sub.isMap {
@@ -1309,7 +1344,23 @@ func (n *Node) addSubscription(ch string, sub subInfo) (int64, error) {
 			}
 		}
 	}
-	return chanID, nil
+	if res.firstJoinLeave {
+		// The first local subscriber wanting join/leave pushes: receive the
+		// channel's join/leave messages. Before the subscription's own join
+		// is published (after the subscribe), so it gets that join too.
+		if pm := n.getPresenceManager(ch); pm != nil {
+			n.metrics.incActionCount("presence_subscribe", ch)
+			if err := pm.Subscribe(ch); err != nil {
+				n.rollbackSub(ch, sub)
+				n.dropCreatedMedium(ch, createdMedium)
+				return 0, err
+			}
+		}
+	} else if res.lastJoinLeave {
+		// A resubscribe without join/leave pushes replaced the only receiver.
+		n.unsubscribeFromPresenceWhenNoReceivers(ch)
+	}
+	return res.chanID, nil
 }
 
 // removeSubscription removes subscription of connection on channel
@@ -1320,21 +1371,59 @@ func (n *Node) removeSubscription(ch string, c *Client, subGen uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
 	// subscriptionsInflight is Dec'd inside hub.removeSub (co-located with numSubs).
-	empty, _, wasMap := n.hub.removeSub(ch, c, subGen)
-	if empty {
-		n.unsubscribeFromBrokerWhenEmpty(ch, wasMap)
-	}
+	n.handleSubRemoved(ch, n.hub.removeSubscriber(ch, c, subGen))
 	return nil
 }
 
 // rollbackSub removes a subscription addSubscription added to the Hub but
 // could not complete. If the channel has no local subscribers then, it is
 // unsubscribed from its broker too: a PUB/SUB reconnect meanwhile may have
-// subscribed it already, from the Hub's channels.
+// subscribed it already, from the Hub's channels. Same for join/leave.
 func (n *Node) rollbackSub(ch string, sub subInfo) {
-	if empty, _, wasMap := n.hub.removeSub(ch, sub.client, sub.subGen); empty {
-		n.unsubscribeFromBrokerWhenEmpty(ch, wasMap)
+	n.handleSubRemoved(ch, n.hub.removeSubscriber(ch, sub.client, sub.subGen))
+}
+
+// handleSubRemoved schedules the unsubscribes a removed subscription leads
+// to. The channel's subLock must be held.
+func (n *Node) handleSubRemoved(ch string, res removeSubResult) {
+	if res.empty {
+		n.unsubscribeFromBrokerWhenEmpty(ch, res.wasMap)
 	}
+	if res.lastJoinLeave {
+		n.unsubscribeFromPresenceWhenNoReceivers(ch)
+	}
+}
+
+// unsubscribeFromPresenceWhenNoReceivers unsubscribes the node from the
+// channel's join/leave messages once no local subscription wants join/leave
+// pushes, even if the channel still has other subscribers. Asynchronous,
+// after a second, and only if no receiver came meanwhile (checked under the
+// channel's subLock, which addSubscription subscribes under).
+func (n *Node) unsubscribeFromPresenceWhenNoReceivers(ch string) {
+	submittedAt := time.Now()
+	_ = n.subDissolver.Submit(func() error {
+		timeSpent := time.Since(submittedAt)
+		if timeSpent < time.Second {
+			time.Sleep(time.Second - timeSpent)
+		}
+		subMu := n.subLock(ch)
+		subMu.Lock()
+		defer subMu.Unlock()
+		if n.hub.numJoinLeaveSubs(ch) > 0 {
+			return nil
+		}
+		pm := n.getPresenceManager(ch)
+		if pm == nil {
+			return nil
+		}
+		n.metrics.incActionCount("presence_unsubscribe", ch)
+		if err := pm.Unsubscribe(ch); err != nil {
+			// Cool down a bit since presence manager is not ready to process unsubscription.
+			time.Sleep(500 * time.Millisecond)
+			return err
+		}
+		return nil
+	})
 }
 
 // unsubscribeFromBrokerWhenEmpty unsubscribes the channel from its broker once
@@ -1390,6 +1479,10 @@ func (n *Node) unsubscribeFromBrokerWhenEmpty(ch string, wasMap bool) {
 
 // nodeCmd handles node control command i.e. updates information about known nodes.
 func (n *Node) nodeCmd(node *controlpb.Node) error {
+	if node.Uid != n.uid {
+		n.learnLineageLeft(node.LineageLeft)
+		n.lineagePeersOnce.Do(func() { close(n.lineagePeers) })
+	}
 	isNewNode := n.nodes.add(node)
 	if isNewNode && node.Uid != n.uid {
 		// New Node in cluster
@@ -1525,52 +1618,91 @@ func (n *Node) getPresenceManager(ch string) PresenceManager {
 	return n.presenceManager
 }
 
-// addPresence proxies presence adding to PresenceManager.
-func (n *Node) addPresence(ch string, uid string, info *ClientInfo) error {
+// addPresence proxies presence adding (and join publishing) to PresenceManager.
+func (n *Node) addPresence(ch string, info *ClientInfo, opts AddPresenceOptions) error {
 	presenceManager := n.getPresenceManager(ch)
 	if presenceManager == nil {
 		return nil
 	}
-	n.metrics.incActionCount("add_presence", ch)
-	return presenceManager.AddPresence(ch, uid, info)
+	res, err := presenceManager.AddPresence(context.Background(), ch, info, opts)
+	n.countPresenceAdd(ch, opts, res)
+	return err
 }
 
-// removePresence proxies presence removing to PresenceManager.
-func (n *Node) removePresence(ch string, clientID string, userID string) error {
+// countPresenceAdd counts a presence add of ch made with opts, whatever its
+// error: the action, and the join it published.
+func (n *Node) countPresenceAdd(ch string, opts AddPresenceOptions, res AddPresenceResult) {
+	if !opts.SkipStore {
+		n.metrics.incActionCount("add_presence", ch)
+	}
+	if res.Joined {
+		n.metrics.incMessagesSent("join", ch)
+	}
+}
+
+// removePresence proxies presence removing (and leave publishing) to PresenceManager.
+func (n *Node) removePresence(ch string, info *ClientInfo, opts RemovePresenceOptions) error {
 	presenceManager := n.getPresenceManager(ch)
 	if presenceManager == nil {
 		return nil
 	}
-	n.metrics.incActionCount("remove_presence", ch)
-	return presenceManager.RemovePresence(ch, clientID, userID)
+	res, err := presenceManager.RemovePresence(context.Background(), ch, info, opts)
+	n.countPresenceRemove(ch, opts, res)
+	return err
 }
 
-// PresenceResult wraps presence.
-type PresenceResult struct {
-	Presence map[string]*ClientInfo
-}
-
-func (n *Node) presence(ch string, presenceManager PresenceManager) (PresenceResult, error) {
-	presence, err := presenceManager.Presence(ch)
-	if err != nil {
-		return PresenceResult{}, err
+// countPresenceRemove counts a presence removal of ch made with opts, whatever
+// its error: the action, and the leave it published.
+func (n *Node) countPresenceRemove(ch string, opts RemovePresenceOptions, res RemovePresenceResult) {
+	if !opts.SkipStore {
+		n.metrics.incActionCount("remove_presence", ch)
 	}
-	return PresenceResult{Presence: presence}, nil
+	if res.Left {
+		n.metrics.incMessagesSent("leave", ch)
+	}
 }
 
-// Presence returns a map with information about active clients in channel.
-func (n *Node) Presence(ch string) (PresenceResult, error) {
+// Presence returns information about active clients in channel: all of it
+// with zero PresenceOptions, or a page of it - see PresenceOptions.
+func (n *Node) Presence(ch string, opts PresenceOptions) (PresenceResult, error) {
 	presenceManager := n.getPresenceManager(ch)
 	if presenceManager == nil {
 		return PresenceResult{}, ErrorNotAvailable
 	}
+	if opts.Limit <= 0 {
+		opts.Cursor = ""
+		opts.Limit = 0
+	}
+	if !opts.Ordered {
+		opts.Reverse = false
+	}
 	n.metrics.incActionCount("presence", ch)
 	if n.config.UseSingleFlight {
-		return singleflightDo(&n.presenceGroup, n.metrics.singleflightMergedPresence, ch, func() (PresenceResult, error) {
-			return n.presence(ch, presenceManager)
+		group, key := &n.presenceGroup, ch
+		if opts.Limit > 0 || opts.Ordered {
+			// Ordered and unordered reads, and the two directions, never
+			// share a flight: their results differ.
+			group, key = &n.presencePageGroup, presencePageKey(ch, opts)
+		}
+		return singleflightDo(group, n.metrics.singleflightMergedPresence, key, func() (PresenceResult, error) {
+			return presenceManager.Presence(context.Background(), ch, opts)
 		})
 	}
-	return n.presence(ch, presenceManager)
+	return presenceManager.Presence(context.Background(), ch, opts)
+}
+
+// presencePageKey is unambiguous: the channel is length-prefixed, the read
+// kind ("u" unordered, "o" ordered, "r" ordered newest first) and the limit
+// end with ":", the cursor is the rest.
+func presencePageKey(ch string, opts PresenceOptions) string {
+	kind := "u"
+	if opts.Ordered {
+		kind = "o"
+		if opts.Reverse {
+			kind = "r"
+		}
+	}
+	return strconv.Itoa(len(ch)) + ":" + ch + kind + strconv.Itoa(opts.Limit) + ":" + opts.Cursor
 }
 
 func infoFromProto(v *protocol.ClientInfo) *ClientInfo {
@@ -1642,7 +1774,20 @@ func pubFromProto(pub *protocol.Publication) *Publication {
 		Removed:    pub.GetRemoved(),
 		Score:      pub.GetScore(),
 		Version:    pub.GetVersion(),
+
+		PrevTags: prevTagsFromProto(pub),
 	}
+}
+
+// prevTagsFromProto returns Publication.PrevTags of a publication from a broker.
+func prevTagsFromProto(pub *protocol.Publication) map[string]string {
+	if !pub.GetTagsChanged() {
+		return nil
+	}
+	if tags := pub.GetPrevTags(); tags != nil {
+		return tags
+	}
+	return map[string]string{}
 }
 
 // PresenceStatsResult wraps presence stats.
@@ -1651,7 +1796,7 @@ type PresenceStatsResult struct {
 }
 
 func (n *Node) presenceStats(ch string, presenceManager PresenceManager) (PresenceStatsResult, error) {
-	presenceStats, err := presenceManager.PresenceStats(ch)
+	presenceStats, err := presenceManager.PresenceStats(context.Background(), ch)
 	if err != nil {
 		return PresenceStatsResult{}, err
 	}
@@ -1707,7 +1852,7 @@ func (n *Node) history(ch string, opts HistoryOptions) (HistoryResult, error) {
 		return HistoryResult{}, ErrorBadRequest
 	}
 
-	pubs, streamTop, err := n.getBroker(ch).History(ch, opts)
+	pubs, streamTop, err := n.getBroker(ch).History(context.Background(), ch, opts)
 	if err != nil {
 		return HistoryResult{}, err
 	}
@@ -1770,6 +1915,10 @@ func (n *Node) historySingleFlight(ch string, opts HistoryOptions) (HistoryResul
 	builder.WriteString(strconv.FormatBool(opts.Filter.Reverse))
 	builder.WriteString(",meta_ttl:")
 	builder.WriteString(opts.MetaTTL.String())
+	if opts.MetaTTLInitial != 0 {
+		builder.WriteString(",meta_ttl_initial:")
+		builder.WriteString(opts.MetaTTLInitial.String())
+	}
 	key := builder.String()
 
 	// Return the result even when err != nil: history returns a populated
@@ -1794,24 +1943,24 @@ func (n *Node) recoveryLimit(maxPublications int) int {
 
 // recoverHistory recovers publications since StreamPosition last seen by client,
 // at most maxPublications of them - see recoveryLimit.
-func (n *Node) recoverHistory(ch string, since StreamPosition, historyMetaTTL time.Duration, maxPublications int) (HistoryResult, error) {
+func (n *Node) recoverHistory(ch string, since StreamPosition, historyMetaTTL, historyMetaTTLInitial time.Duration, maxPublications int) (HistoryResult, error) {
 	n.metrics.incActionCount("history_recover", ch)
 	limit := n.recoveryLimit(maxPublications)
 	return n.History(ch, WithHistoryFilter(HistoryFilter{
 		Limit: limit,
 		Since: &since,
-	}), WithHistoryMetaTTL(historyMetaTTL))
+	}), WithHistoryMetaTTL(historyMetaTTL), WithHistoryMetaTTLInitial(historyMetaTTLInitial))
 }
 
 // recoverCache recovers last publication in channel. With a tags filter it looks
 // through at most maxPublications of the latest ones - see recoveryLimit.
-func (n *Node) recoverCache(ch string, historyMetaTTL time.Duration, maxPublications int, tf *tagsFilter, serverTf *tagsFilter) (*Publication, *Publication, StreamPosition, error) {
+func (n *Node) recoverCache(ch string, historyMetaTTL, historyMetaTTLInitial time.Duration, maxPublications int, tf *tagsFilter, serverTf *tagsFilter) (*Publication, *Publication, StreamPosition, error) {
 	n.metrics.incActionCount("history_recover_cache", ch)
 	if tf == nil && serverTf == nil {
 		hr, err := n.History(ch, WithHistoryFilter(HistoryFilter{
 			Limit:   1,
 			Reverse: true,
-		}), WithHistoryMetaTTL(historyMetaTTL))
+		}), WithHistoryMetaTTL(historyMetaTTL), WithHistoryMetaTTLInitial(historyMetaTTLInitial))
 		if err != nil {
 			return nil, nil, StreamPosition{}, err
 		}
@@ -1825,7 +1974,7 @@ func (n *Node) recoverCache(ch string, historyMetaTTL time.Duration, maxPublicat
 	hr, err := n.History(ch, WithHistoryFilter(HistoryFilter{
 		Limit:   n.recoveryLimit(maxPublications),
 		Reverse: true,
-	}), WithHistoryMetaTTL(historyMetaTTL))
+	}), WithHistoryMetaTTL(historyMetaTTL), WithHistoryMetaTTLInitial(historyMetaTTLInitial))
 	if err != nil {
 		return nil, nil, StreamPosition{}, err
 	}
@@ -1847,13 +1996,13 @@ func (n *Node) recoverCache(ch string, historyMetaTTL time.Duration, maxPublicat
 }
 
 // streamTop returns current stream top StreamPosition for a channel.
-func (n *Node) streamTop(ch string, historyMetaTTL time.Duration) (StreamPosition, error) {
+func (n *Node) streamTop(ch string, historyMetaTTL, historyMetaTTLInitial time.Duration) (StreamPosition, error) {
 	n.metrics.incActionCount("history_stream_top", ch)
 	// This runs for every positioned channel on every periodic position check, so
 	// build options directly instead of going through History's variadic
 	// HistoryOption closures, which force HistoryOptions to escape to the heap.
 	// historyWithOptions still reports the shared "history" action metric.
-	historyResult, err := n.historyWithOptions(ch, HistoryOptions{MetaTTL: historyMetaTTL})
+	historyResult, err := n.historyWithOptions(ch, HistoryOptions{MetaTTL: historyMetaTTL, MetaTTLInitial: historyMetaTTLInitial})
 	if err != nil {
 		return StreamPosition{}, err
 	}
@@ -1874,8 +2023,87 @@ func (n *Node) mapStreamTop(ch string) (StreamPosition, error) {
 	return streamResult.Position, nil
 }
 
-// posTime is the client's positionCheckTime in Unix seconds, see channelMedium.CheckPosition.
-func (n *Node) checkPosition(ch string, clientPosition StreamPosition, historyMetaTTL time.Duration, isMap bool, posTime int64) (bool, error) {
+// positionCheckTop reads the stream top of a channel for a position check.
+func (n *Node) positionCheckTop(ch string, isMap bool, historyMetaTTL, historyMetaTTLInitial time.Duration) (StreamPosition, error) {
+	if isMap {
+		return n.mapStreamTop(ch)
+	}
+	return n.streamTop(ch, historyMetaTTL, historyMetaTTLInitial)
+}
+
+// readStreamSince reads at most limit publications of the channel stream after
+// since, for a gap repair. It waits for a free repair slot until ctx is done.
+func (n *Node) readStreamSince(ctx context.Context, ch string, isMap bool, since StreamPosition, limit int, historyMetaTTL time.Duration) ([]*Publication, StreamPosition, error) {
+	select {
+	case n.gapRepairSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, StreamPosition{}, ctx.Err()
+	}
+	defer func() { <-n.gapRepairSlots }()
+	if isMap {
+		mapBroker := n.getMapBroker(ch)
+		if mapBroker == nil {
+			return nil, StreamPosition{}, errors.New("no map broker for channel")
+		}
+		n.metrics.incActionCount("map_stream_gap_repair", ch)
+		// No meta TTL here: the map broker takes it from the channel's
+		// MapChannelOptions, as for a subscriber's stream read.
+		res, err := mapBroker.ReadStream(ctx, ch, MapReadStreamOptions{
+			Filter: StreamFilter{Since: &since, Limit: limit},
+		})
+		return res.Publications, res.Position, err
+	}
+	n.metrics.incActionCount("history_gap_repair", ch)
+	hr, err := n.historyWithOptions(ch, HistoryOptions{
+		Filter:  HistoryFilter{Since: &since, Limit: limit},
+		MetaTTL: historyMetaTTL,
+	})
+	return hr.Publications, hr.StreamPosition, err
+}
+
+func (n *Node) incGapRepair(ch string, result string, publications int) {
+	n.metrics.incGapRepair(ch, result, publications)
+}
+
+// observeHistoryMetaTTL passes the history meta TTL of a new subscription to the
+// channel's medium when it repairs gaps: its repair reads use it.
+func (n *Node) observeHistoryMetaTTL(ch string, metaTTL time.Duration) {
+	if n.config.GetChannelMediumOptions == nil {
+		return
+	}
+	mu := n.mediumLock(ch)
+	mu.Lock()
+	medium, ok := n.mediumShard(ch)[ch]
+	mu.Unlock()
+	if !ok || !medium.options.GapRepair {
+		return
+	}
+	if metaTTL <= 0 {
+		metaTTL = n.config.HistoryMetaTTL
+	}
+	medium.observeHistoryMetaTTL(metaTTL)
+}
+
+// observeSubscribedPosition passes the stream position a new subscription read
+// to the channel medium for gap repair.
+func (n *Node) observeSubscribedPosition(ch string, sp StreamPosition) {
+	if n.config.GetChannelMediumOptions == nil {
+		return
+	}
+	mu := n.mediumLock(ch)
+	mu.Lock()
+	medium, ok := n.mediumShard(ch)[ch]
+	mu.Unlock()
+	if !ok || !medium.options.GapRepair {
+		return
+	}
+	medium.observeSubscribedPosition(sp)
+}
+
+// checkPosition compares a client's position with the stream top. The result is
+// final, except errPositionBehind: the client may just not have got the last
+// publications yet.
+func (n *Node) checkPosition(ch string, clientPosition StreamPosition, historyMetaTTL, historyMetaTTLInitial time.Duration, isMap bool) (valid bool, err error) {
 	if isMap {
 		mapBroker := n.getMapBroker(ch)
 		if mapBroker == nil {
@@ -1901,45 +2129,44 @@ func (n *Node) checkPosition(ch string, clientPosition StreamPosition, historyMe
 	medium, ok := n.mediumShard(ch)[ch]
 	mu.Unlock()
 	if ok && medium.options.SharedPositionSync {
-		checked, validPosition, err := medium.CheckPosition(historyMetaTTL, clientPosition, n.config.ClientChannelPositionCheckDelay, posTime)
-		if err != nil {
-			n.metrics.positionChecksShared.failed.Inc()
-			// Will be checked later.
-			return false, err
-		}
-		if !checked {
-			// Check was skipped, another check for the channel was performed within checkDelay.
-			return true, nil
-		}
-		n.metrics.positionChecksShared.forResult(validPosition).Inc()
-		return validPosition, nil
+		return n.metrics.positionChecksShared.count(medium.CheckPosition(historyMetaTTL, historyMetaTTLInitial, clientPosition, n.config.ClientChannelPositionCheckDelay))
 	}
+	defer func() { _, _ = n.metrics.positionChecksDirect.count(valid, err) }()
 	// No medium for channel or position sync disabled – check position over Broker.
-	if isMap {
-		streamTop, err := n.mapStreamTop(ch)
-		if err != nil {
-			n.metrics.positionChecksDirect.failed.Inc()
-			return false, err
+	// A medium repairing a gap holds publications the stream already has: the
+	// check waits for the repair.
+	var repairSeq uint64
+	if ok {
+		var repairing bool
+		if repairSeq, repairing = medium.repairState(); repairing {
+			return false, errPositionNotChecked
 		}
-		validPosition := streamTop.Epoch == clientPosition.Epoch && clientPosition.Offset == streamTop.Offset
-		n.metrics.positionChecksDirect.forResult(validPosition).Inc()
-		return validPosition, nil
 	}
-	streamTop, err := n.streamTop(ch, historyMetaTTL)
+	streamTop, err := n.positionCheckTop(ch, isMap, historyMetaTTL, historyMetaTTLInitial)
 	if err != nil {
-		n.metrics.positionChecksDirect.failed.Inc()
-		// Will be checked later.
 		return false, err
 	}
-	validPosition := streamTop.Epoch == clientPosition.Epoch && clientPosition.Offset == streamTop.Offset
-	n.metrics.positionChecksDirect.forResult(validPosition).Inc()
-	return validPosition, nil
+	valid = streamTop.Epoch == clientPosition.Epoch && clientPosition.Offset == streamTop.Offset
+	if !valid && ok && medium.repairedSince(repairSeq) {
+		return false, errPositionNotChecked
+	}
+	if !valid && ok && medium.repairTail(streamTop) {
+		// The last publications were lost: they are being repaired.
+		return false, errPositionNotChecked
+	}
+	if n.config.GetInsufficientStateMaxDelay != nil && clientPosition.isAheadOf(streamTop) {
+		return false, errStreamWentBack
+	}
+	if clientPosition.isBehind(streamTop) {
+		return false, errPositionBehind{top: streamTop}
+	}
+	return valid, nil
 }
 
 // RemoveHistory removes channel history.
 func (n *Node) RemoveHistory(ch string) error {
 	n.metrics.incActionCount("history_remove", ch)
-	return n.getBroker(ch).RemoveHistory(ch)
+	return n.getBroker(ch).RemoveHistory(context.Background(), ch)
 }
 
 type nodeRegistry struct {
@@ -2004,6 +2231,7 @@ func (r *nodeRegistry) add(info *controlpb.Node) bool {
 				Uptime:      info.Uptime,
 				Data:        info.Data,
 				NumSubs:     info.NumSubs,
+				LineageLeft: info.LineageLeft,
 				Metrics:     node.Metrics,
 			}
 		}
@@ -2186,7 +2414,7 @@ func (n *Node) HandlePublication(ch string, pub *Publication, sp StreamPosition,
 	return n.handlePublication(ch, sp, pub, prevPub, nil)
 }
 
-// HandleJoin coming from Broker.
+// HandleJoin coming from PresenceManager.
 func (n *Node) HandleJoin(ch string, info *ClientInfo) error {
 	if info == nil {
 		panic("nil join ClientInfo received, this must never happen")
@@ -2194,7 +2422,7 @@ func (n *Node) HandleJoin(ch string, info *ClientInfo) error {
 	return n.handleJoin(ch, info)
 }
 
-// HandleLeave coming from Broker.
+// HandleLeave coming from PresenceManager.
 func (n *Node) HandleLeave(ch string, info *ClientInfo) error {
 	if info == nil {
 		panic("nil leave ClientInfo received, this must never happen")
@@ -2413,4 +2641,77 @@ func (n *Node) MapClear(ctx context.Context, ch string, opts MapClearOptions) er
 	}
 	n.metrics.incActionCount("map_clear", ch)
 	return mapBroker.Clear(ctx, ch, opts)
+}
+
+// lineageLeftExchanged is how many of its most recently replaced lineage tokens
+// a node sends with its node info.
+const lineageLeftExchanged = 64
+
+// lineageLeftExchangeWindow: a node sends the tokens replaced within this
+// window. Only a primary that stayed up isolated, kept our scripts and never
+// resynced can present a replaced token and pass the gate, so the tokens that
+// matter are those replaced since such a server was cut off. Older tokens stay
+// known to the nodes that saw them; with no rotation within the window, node
+// info carries none.
+const lineageLeftExchangeWindow = 24 * time.Hour
+
+// lineagePeersWait bounds how long a node starting its first lineage call
+// waits to hear from another node (others answer a new node at once).
+var lineagePeersWait = 300 * time.Millisecond
+
+func (n *Node) registerLineage(l *redisLineage) {
+	n.lineages.Store(l, struct{}{})
+}
+
+// awaitLineagePeers waits, once, until this node heard from another node or
+// lineagePeersWait passed since it could (since Run). A call made before Run
+// does not wait and does not end the wait: no other node can be heard yet.
+func (n *Node) awaitLineagePeers(ctx context.Context) {
+	select {
+	case <-n.lineagePeers:
+		return
+	default:
+	}
+	from := n.lineagePeersFrom.Load()
+	if from == 0 {
+		return
+	}
+	wait := lineagePeersWait - time.Since(time.Unix(0, from))
+	if wait <= 0 {
+		n.lineagePeersOnce.Do(func() { close(n.lineagePeers) })
+		return
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-n.lineagePeers:
+	case <-t.C:
+		n.lineagePeersOnce.Do(func() { close(n.lineagePeers) })
+	case <-ctx.Done():
+	}
+}
+
+// learnLineageLeft records lineage tokens another node saw replaced. A lineage
+// whose current token is among them rotates: its server is a stale copy.
+func (n *Node) learnLineageLeft(left []*controlpb.LineageToken) {
+	if len(left) == 0 {
+		return
+	}
+	tokens := make([]string, len(left))
+	ats := make([]int64, len(left))
+	for i, t := range left {
+		tokens[i], ats[i] = t.GetToken(), t.GetReplacedAt()
+	}
+	if !n.lineageLeft.addPairs(tokens, ats) {
+		return
+	}
+	n.lineages.Range(func(k, _ any) bool {
+		l := k.(*redisLineage)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			l.reconcile(ctx)
+		}()
+		return true
+	})
 }

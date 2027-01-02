@@ -24,13 +24,13 @@ type singleFlightBlockingPresenceManager struct {
 	presenceStatsCalls int32
 }
 
-func (m *singleFlightBlockingPresenceManager) Presence(_ string) (map[string]*ClientInfo, error) {
+func (m *singleFlightBlockingPresenceManager) Presence(_ context.Context, _ string, _ PresenceOptions) (PresenceResult, error) {
 	atomic.AddInt32(&m.presenceCalls, 1)
 	<-m.releaseCh
-	return map[string]*ClientInfo{}, nil
+	return PresenceResult{}, nil
 }
 
-func (m *singleFlightBlockingPresenceManager) PresenceStats(_ string) (PresenceStats, error) {
+func (m *singleFlightBlockingPresenceManager) PresenceStats(_ context.Context, _ string) (PresenceStats, error) {
 	atomic.AddInt32(&m.presenceStatsCalls, 1)
 	<-m.releaseCh
 	return PresenceStats{NumClients: 1}, nil
@@ -159,7 +159,7 @@ func TestSingleFlightPresenceMergesConcurrentCalls(t *testing.T) {
 
 	errs := make([]error, singleFlightConcurrentCalls)
 	callConcurrently(singleFlightConcurrentCalls, func() { close(releaseCh) }, func(i int) {
-		_, errs[i] = node.Presence("singleflight-presence")
+		_, errs[i] = node.Presence("singleflight-presence", PresenceOptions{})
 	})
 
 	require.Equal(t, int32(1), atomic.LoadInt32(&pm.presenceCalls))

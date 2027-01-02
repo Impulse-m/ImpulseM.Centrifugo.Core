@@ -12,6 +12,17 @@ type Item struct {
 	Channel   string
 	Key       string
 	FrameType protocol.FrameType
+	// PubTime is the low 32 bits of the time of the publication Data carries, in
+	// Unix milliseconds (see Publication.Time), read with PubTimeLag. Zero if Data is
+	// not a live publication or its time is unknown. It takes the padding after
+	// FrameType, so on 64-bit platforms it does not make Item larger.
+	PubTime uint32
+}
+
+// PubTimeLag returns the milliseconds from PubTime to nowMilli. Correct for lags
+// within about 24 days, negative if PubTime is ahead.
+func (i *Item) PubTimeLag(nowMilli int64) int64 {
+	return int64(int32(uint32(nowMilli) - i.PubTime))
 }
 
 // Queue is an unbounded queue of Item.
@@ -203,6 +214,7 @@ func (q *Queue) Remove() (Item, bool) {
 		return Item{}, false
 	}
 	i := q.nodes[q.head]
+	q.nodes[q.head] = Item{} // clear to avoid memory leak
 	q.head = (q.head + 1) % len(q.nodes)
 	q.cnt--
 	q.size -= len(i.Data)

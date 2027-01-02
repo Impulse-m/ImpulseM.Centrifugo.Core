@@ -19,6 +19,8 @@
 -- ARGV[9] - now in milliseconds
 -- ARGV[10] - expire at in milliseconds (now plus presence TTL)
 -- ARGV[11] - max stream length, 0 means no cap
+-- Returns {event, added}: event is 1 when the occupied event was written, 2 when it was dropped at the cap, 0 when the
+-- channel was occupied already. added is 1 when the client was not present.
 
 -- The channel is occupied when its hash has clients, or when its expire entry is
 -- still unresolved: a read may have cleaned the expired clients already, but no
@@ -32,7 +34,7 @@ if ARGV[6] ~= '0' then
 end
 
 -- Add per-client presence.
-redis.call("hset", KEYS[2], ARGV[3], ARGV[4])
+local added = redis.call("hset", KEYS[2], ARGV[3], ARGV[4])
 redis.call("expire", KEYS[2], ARGV[1])
 if ARGV[7] == '0' then
     redis.call("zadd", KEYS[1], ARGV[2], ARGV[3])
@@ -62,10 +64,10 @@ if cancelled == 1 then
     redis.call("hdel", KEYS[8], ARGV[8])
 end
 if occupied or cancelled == 1 then
-    return 0
+    return {0, added}
 end
 if tonumber(ARGV[11]) > 0 and redis.call("xlen", KEYS[5]) >= tonumber(ARGV[11]) then
-    return 2
+    return {2, added}
 end
 redis.call("xadd", KEYS[5], "*", "c", ARGV[8], "t", "occupied", "ms", ARGV[9])
-return 1
+return {1, added}

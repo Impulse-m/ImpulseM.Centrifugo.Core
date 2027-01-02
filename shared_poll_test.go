@@ -29,17 +29,17 @@ type controllableBroker struct {
 	unsubscribeFunc func(ch string) error
 }
 
-func (b *controllableBroker) RegisterBrokerEventHandler(_ BrokerEventHandler) error { return nil }
-func (b *controllableBroker) Publish(_ string, _ []byte, _ PublishOptions) (PublishResult, error) {
+func (b *controllableBroker) RegisterEventHandler(_ BrokerEventHandler) error { return nil }
+func (b *controllableBroker) Publish(ctx context.Context, _ string, _ []byte, _ PublishOptions) (PublishResult, error) {
 	return PublishResult{}, nil
 }
 func (b *controllableBroker) PublishJoin(_ string, _ *ClientInfo) error  { return nil }
 func (b *controllableBroker) PublishLeave(_ string, _ *ClientInfo) error { return nil }
 func (b *controllableBroker) PublishControl(_ []byte, _, _ string) error { return nil }
-func (b *controllableBroker) History(_ string, _ HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *controllableBroker) History(ctx context.Context, _ string, _ HistoryOptions) ([]*Publication, StreamPosition, error) {
 	return nil, StreamPosition{}, nil
 }
-func (b *controllableBroker) RemoveHistory(_ string) error { return nil }
+func (b *controllableBroker) RemoveHistory(ctx context.Context, _ string) error { return nil }
 
 func (b *controllableBroker) Subscribe(channels ...string) error {
 	for _, ch := range channels {
@@ -1807,7 +1807,7 @@ func newTestNodeWithControllableBroker(t *testing.T, broker *controllableBroker,
 	err = node.Run()
 	require.NoError(t, err)
 
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 	return node

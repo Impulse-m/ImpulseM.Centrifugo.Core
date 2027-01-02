@@ -53,7 +53,7 @@ func TestClientConnectTTLWithRefreshLead(t *testing.T) {
 		UserID:   "42",
 		ExpireAt: expireAt,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 
 	rwWrapper := testReplyWriterWrapper()
 	err := client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw)
@@ -88,7 +88,7 @@ func TestClientConnectTTLWithRefreshLeadServerSideRefresh(t *testing.T) {
 		UserID:   "42",
 		ExpireAt: time.Now().Unix() + 600,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 
 	rwWrapper := testReplyWriterWrapper()
 	err := client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw)
@@ -117,7 +117,7 @@ func TestClientRefreshTTLWithRefreshLead(t *testing.T) {
 		UserID:   "42",
 		ExpireAt: time.Now().Unix() + 60,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 
 	expireAt := time.Now().Unix() + 600
 
@@ -165,7 +165,7 @@ func TestClientRefreshTTLWithoutRefreshLead(t *testing.T) {
 		UserID:   "42",
 		ExpireAt: time.Now().Unix() + 60,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 
 	expireAt := time.Now().Unix() + 600
 

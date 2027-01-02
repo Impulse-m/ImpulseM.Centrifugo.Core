@@ -24,7 +24,7 @@ func TestClientConnectTokenIdentity(t *testing.T) {
 		UserID:        "42",
 		TokenIdentity: identity,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 
 	rwWrapper := testReplyWriterWrapper()
 	err := client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw)
@@ -44,7 +44,7 @@ func newTokenIdentityServerRefreshTestClient(t *testing.T, node *Node, identity 
 		ExpireAt:      time.Now().Unix() + 60,
 		TokenIdentity: identity,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	return client
 }
@@ -151,7 +151,7 @@ func newTokenIdentityClientSideRefreshTestClient(t *testing.T, node *Node, ident
 		ExpireAt:      time.Now().Unix() + 60,
 		TokenIdentity: identity,
 	})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 	return client
 }

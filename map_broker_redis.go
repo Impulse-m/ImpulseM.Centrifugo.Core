@@ -3,9 +3,11 @@ package centrifuge
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,19 +108,25 @@ type RedisMapBroker struct {
 	// after construction (shared with the package-level precomputed table).
 	partitionTags []string
 
-	addScript           *rueidis.Lua
-	readOrderedScript   *rueidis.Lua
-	readUnorderedScript *rueidis.Lua
-	readStreamScript    *rueidis.Lua
-	readMetaScript      *rueidis.Lua
+	pubSubBudget        *pubSubBudget
+	addScript           *lineageScript
+	resetLostScript     *rueidis.Lua
+	watermarks          *offsetWatermarks
+	readOrderedScript   *lineageScript
+	readUnorderedScript *lineageScript
+	readStreamScript    *lineageScript
+	readMetaScript      *lineageScript
 	presenceStatsScript *rueidis.Lua
 	findExpiredScript   *rueidis.Lua
-	batchRemoveScript   *rueidis.Lua
+	batchRemoveScript   *lineageScript
 
 	closeCh       chan struct{}
 	closeOnce     sync.Once
 	shardChannel  string
 	messagePrefix string
+
+	// reports are the startup lineage reports, stopped on Close.
+	reports *lineageReports
 }
 
 var _ MapBroker = (*RedisMapBroker)(nil)
@@ -133,8 +141,28 @@ type RedisMapBrokerConfig struct {
 	// By default, empty string is used.
 	Name string
 	// LoadSHA1 enables loading SHA1 from Redis via SCRIPT LOAD instead of calculating
-	// it on the client side. This is useful for FIPS compliance.
+	// it on the client side. This is useful for FIPS compliance. It is always on
+	// in FIPS-only mode (GODEBUG=fips140=only), where SHA-1 can't be computed here.
 	LoadSHA1 bool
+	// DetectLostWrites makes the broker detect that a Redis failover
+	// or a restart may have lost writes to a map (a promoted replica that
+	// missed the last writes, a restart from an older RDB or AOF), so its
+	// maps start a new epoch and subscribers resync instead of missing
+	// publications. It uses the script cache of Redis 7+ and Valkey and needs no
+	// extra permissions; on other servers only reused offsets are detected, per
+	// channel. Off by default: the broker then works as it did before the option
+	// existed.
+	DetectLostWrites bool
+	// DetectLostWritesWithInfo makes the broker detect lost writes as with
+	// DetectLostWrites, but reading the server's replication ID with INFO, on
+	// every server that allows INFO in scripts, including Redis 6 and
+	// Dragonfly, at the cost of INFO in every meta script. INFO needs the
+	// @dangerous ACL category. The ID also changes when nothing was lost - a
+	// primary gets its first replica, or has had none for repl-backlog-ttl - and
+	// maps then start new epochs too. In Redis Cluster, maps of a slot
+	// moved to another node start new epochs as well. It turns on detection by
+	// itself: DetectLostWrites isn't needed with it.
+	DetectLostWritesWithInfo bool
 	// IdempotentResultTTL is a time-to-live for idempotent result.
 	IdempotentResultTTL time.Duration
 	// SubscribeOnReplica allows subscribing on replica Redis nodes.
@@ -173,6 +201,11 @@ type RedisMapBrokerConfig struct {
 	// expected to work everywhere, the knob only exists for tests.
 	pubSubProbeInterval time.Duration
 
+	// PubSubQueueMaxSize is the maximum size in bytes of messages received
+	// over PUB/SUB which wait to be processed. See the field with the same name
+	// in RedisBrokerConfig for the details. Zero value means 64MB.
+	PubSubQueueMaxSize int
+
 	// numPubSubProcessors allows configuring number of workers which will process
 	// messages coming from Redis PUB/SUB.
 	numPubSubProcessors int
@@ -191,6 +224,14 @@ type RedisMapBrokerConfig struct {
 func NewRedisMapBroker(n *Node, conf RedisMapBrokerConfig) (*RedisMapBroker, error) {
 	if len(conf.Shards) == 0 {
 		return nil, errors.New("state broker: no shards provided")
+	}
+	if fips140.Enforced() {
+		// SHA-1 can't be computed here in FIPS-only mode.
+		conf.LoadSHA1 = true
+	}
+	if conf.DetectLostWritesWithInfo {
+		// Detection with INFO is detection too.
+		conf.DetectLostWrites = true
 	}
 
 	if conf.SubscribeOnReplica {
@@ -249,30 +290,16 @@ func NewRedisMapBroker(n *Node, conf RedisMapBrokerConfig) (*RedisMapBroker, err
 	}
 
 	e := &RedisMapBroker{
-		node:          n,
-		conf:          conf,
-		shards:        shardWrappers,
-		partitionTags: partitionTags,
-		addScript: rueidis.NewLuaScript(
-			brokerStatePublishScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
-		readOrderedScript: rueidis.NewLuaScript(
-			brokerStateReadOrderedScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
-		readUnorderedScript: rueidis.NewLuaScript(
-			brokerStateReadUnorderedScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
-		readStreamScript: rueidis.NewLuaScript(
-			brokerStateReadStreamScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
-		readMetaScript: rueidis.NewLuaScript(
-			brokerStateReadMetaScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
+		pubSubBudget:        newPubSubBudget(conf.PubSubQueueMaxSize),
+		node:                n,
+		conf:                conf,
+		shards:              shardWrappers,
+		partitionTags:       partitionTags,
+		addScript:           newLineageScript("map_add", lineageMapHelpers+brokerStatePublishScriptSource, conf.LoadSHA1),
+		readOrderedScript:   newLineageScript("map_read_ordered", lineageMapHelpers+brokerStateReadOrderedScriptSource, conf.LoadSHA1),
+		readUnorderedScript: newLineageScript("map_read_unordered", lineageMapHelpers+brokerStateReadUnorderedScriptSource, conf.LoadSHA1),
+		readStreamScript:    newLineageScript("map_read_stream", lineageMapHelpers+brokerStateReadStreamScriptSource, conf.LoadSHA1),
+		readMetaScript:      newLineageScript("map_read_meta", lineageMapHelpers+brokerStateReadMetaScriptSource, conf.LoadSHA1),
 		presenceStatsScript: rueidis.NewLuaScript(
 			brokerStateStatsScriptSource,
 			rueidis.WithLoadSHA1(conf.LoadSHA1),
@@ -281,11 +308,23 @@ func NewRedisMapBroker(n *Node, conf RedisMapBrokerConfig) (*RedisMapBroker, err
 			brokerStateFindExpiredScriptSource,
 			rueidis.WithLoadSHA1(conf.LoadSHA1),
 		),
-		batchRemoveScript: rueidis.NewLuaScript(
-			brokerStateBatchRemoveScriptSource,
-			rueidis.WithLoadSHA1(conf.LoadSHA1),
-		),
-		closeCh: make(chan struct{}),
+		batchRemoveScript: newLineageScript("map_batch_remove", lineageMapHelpers+brokerStateBatchRemoveScriptSource, conf.LoadSHA1),
+		closeCh:           make(chan struct{}),
+		reports:           newLineageReports(),
+		resetLostScript:   rueidis.NewLuaScript(resetLostMapStreamSource, rueidis.WithLoadSHA1(conf.LoadSHA1)),
+	}
+	for _, sw := range e.shards {
+		sw.shard.ensureLineage(n)
+	}
+	if conf.DetectLostWrites {
+		e.watermarks = newOffsetWatermarks()
+		for _, sw := range e.shards {
+			l := e.lin(sw.shard)
+			for _, ls := range []*lineageScript{e.addScript, e.readOrderedScript, e.readUnorderedScript, e.readStreamScript, e.readMetaScript, e.batchRemoveScript} {
+				l.register(ls, conf.LoadSHA1)
+			}
+			l.setLogger(n, conf.Name)
+		}
 	}
 	e.shardChannel = conf.Prefix + redisPubSubShardChannelSuffix
 	e.messagePrefix = conf.Prefix + redisClientChannelPrefix
@@ -311,7 +350,6 @@ func NewRedisMapBroker(n *Node, conf RedisMapBrokerConfig) (*RedisMapBroker, err
 
 	if e.conf.CleanupInterval > 0 {
 		go e.runCleanupWorker(context.Background())
-		go e.runCleanupLagWorker(context.Background())
 	}
 
 	return e, nil
@@ -383,6 +421,55 @@ func (e *RedisMapBroker) stateExpireKey(s *RedisShard, ch string) string {
 	return e.buildKey(s, ch, ":state:expire:")
 }
 
+// removedKey and removedOrderKey have the versions of removed keys, see
+// MapRemoveOptions.Version. Not under ":state:": there the key would be the
+// state of a channel "removed:"+ch.
+func (e *RedisMapBroker) removedKey(s *RedisShard, ch string) string {
+	return e.buildKey(s, ch, ":state_removed:")
+}
+
+func (e *RedisMapBroker) removedOrderKey(s *RedisShard, ch string) string {
+	return e.buildKey(s, ch, ":state_removed_order:")
+}
+
+// tagsKey is a hash of the tags of the entries, as encodeSortedTags returns them, for
+// a publish to compare its tags with. Nodes of a version before it don't update it:
+// while they publish to a map too, a change of tags may be missed.
+func (e *RedisMapBroker) tagsKey(s *RedisShard, ch string) string {
+	return e.buildKey(s, ch, ":state_tags:")
+}
+
+// encodeSortedTags returns the tags as they are in an encoded Publication, but in
+// a fixed order, so that equal tags are equal strings.
+func encodeSortedTags(tags map[string]string) (string, error) {
+	if len(tags) == 0 {
+		return "", nil
+	}
+	fields := make([]string, 0, len(tags))
+	for k, v := range tags {
+		field, err := (&protocol.Publication{Tags: map[string]string{k: v}}).MarshalCF()
+		if err != nil {
+			return "", err
+		}
+		fields = append(fields, string(field))
+	}
+	slices.Sort(fields)
+	return strings.Join(fields, ""), nil
+}
+
+// redisStateCleanupMargin is how long the state keys live at least after the last
+// entry expired, for the cleanup to publish its removal.
+const redisStateCleanupMargin = 10 * time.Minute
+
+// redisStateTTL is the TTL of the keys with the state of a map: its meta TTL, but
+// always longer than the TTL of an entry. Zero: permanent.
+func redisStateTTL(chOpts MapChannelOptions) time.Duration {
+	if chOpts.MetaTTL <= 0 {
+		return 0
+	}
+	return max(chOpts.MetaTTL, chOpts.KeyTTL+redisStateCleanupMargin)
+}
+
 func (e *RedisMapBroker) stateMetaKey(s *RedisShard, ch string) string {
 	return e.buildKey(s, ch, ":state:meta:")
 }
@@ -416,7 +503,16 @@ func (e *RedisMapBroker) cleanupRegistrationKeys(s *RedisShard) []string {
 	return keys
 }
 
+// resultCacheKey has the length of the channel if there is a dot in the idempotency key,
+// see RedisBroker.resultCacheKey.
 func (e *RedisMapBroker) resultCacheKey(s *RedisShard, ch string, idempotencyKey string) string {
+	if strings.Contains(idempotencyKey, ".") {
+		taggedCh := ch
+		if s.isCluster {
+			taggedCh = "{" + e.pubSubPartitionHashTag(consistentIndex(ch, e.conf.NumShardedPubSubPartitions)) + "}." + ch
+		}
+		return e.conf.Prefix + ".maps.idempotency." + strconv.Itoa(len(ch)) + "." + taggedCh + "." + idempotencyKey
+	}
 	if !s.isCluster {
 		var builder strings.Builder
 		builder.Grow(len(e.conf.Prefix) + 9 + len(ch) + 1 + len(idempotencyKey))
@@ -446,8 +542,17 @@ func (e *RedisMapBroker) resultCacheKey(s *RedisShard, ch string, idempotencyKey
 }
 
 // buildKey is a helper function to build Redis keys with proper cluster hash tag support
+//
+// ":state:"+"order:room" would be the key of the order of "room". All keys of channels
+// which start as such a kind have other names: ".maps.state."+"order:room",
+// ".maps.state_order."+"order:room". Not only the state, for the map to start with a new
+// epoch after v0.40.1 and older. Not in Redis Cluster, where a hash tag goes after the
+// infix. New kinds must not start with ":state:", see removedKey.
 func (e *RedisMapBroker) buildKey(s *RedisShard, ch string, infix string) string {
 	if !s.isCluster {
+		if strings.HasPrefix(ch, "order:") || strings.HasPrefix(ch, "expire:") || strings.HasPrefix(ch, "meta:") {
+			return e.conf.Prefix + ".maps." + strings.ReplaceAll(strings.Trim(infix, ":"), ":", "_") + "." + ch
+		}
 		var builder strings.Builder
 		builder.Grow(len(e.conf.Prefix) + len(infix) + len(ch))
 		builder.WriteString(e.conf.Prefix)
@@ -502,6 +607,8 @@ func (e *RedisMapBroker) Close(_ context.Context) error {
 	e.closeOnce.Do(func() {
 		close(e.closeCh)
 	})
+	// The reports hold shard connections: done before the shards close.
+	e.reports.stop()
 	return nil
 }
 
@@ -517,6 +624,9 @@ func (e *RedisMapBroker) Clear(ctx context.Context, ch string, _ MapClearOptions
 		e.stateOrderKey(shard, ch),
 		e.stateExpireKey(shard, ch),
 		e.stateMetaKey(shard, ch),
+		e.removedKey(shard, ch),
+		e.removedOrderKey(shard, ch),
+		e.tagsKey(shard, ch),
 	}
 
 	cmds := make(rueidis.Commands, 0, 2)
@@ -615,6 +725,11 @@ func (e *RedisMapBroker) Publish(ctx context.Context, ch string, key string, opt
 		return MapUpdateResult{}, err
 	}
 
+	encodedTags, err := encodeSortedTags(opts.Tags)
+	if err != nil {
+		return MapUpdateResult{}, err
+	}
+
 	// stateBytes is nil — Lua will use streamBytes for both state and stream.
 	var stateBytes []byte
 
@@ -691,37 +806,36 @@ func (e *RedisMapBroker) Publish(ctx context.Context, ch string, key string, opt
 		expectedEpoch = opts.ExpectedPosition.Epoch
 	}
 
-	// In Redis Cluster, all KEYS in a Lua script must hash to the same slot. Empty string
-	// keys hash to slot 0, which differs from the hash-tagged real keys. Compute a slot-
-	// aligned nil key placeholder and substitute it for any empty KEYS. The Lua script
-	// converts these back to '' using ARGV[23].
-	nilKey := ""
-	if s.shard.isCluster {
-		nilKey = e.buildKey(s.shard, ch, ":nil:")
-		if streamKey == "" {
-			streamKey = nilKey
-		}
-		if metaKey == "" {
-			metaKey = nilKey
-		}
-		if resultKey == "" {
-			resultKey = nilKey
-		}
-		if stateHashKey == "" {
-			stateHashKey = nilKey
-		}
-		if stateOrderKey == "" {
-			stateOrderKey = nilKey
-		}
-		if stateExpireKey == "" {
-			stateExpireKey = nilKey
-		}
-		if stateMetaKey == "" {
-			stateMetaKey = nilKey
-		}
-		if cleanupRegKey == "" {
-			cleanupRegKey = nilKey
-		}
+	// Unused KEYS get a placeholder, which the Lua script converts back to ''
+	// using ARGV[23]. In Redis Cluster all KEYS of a script must hash to the
+	// same slot, and an empty key hashes to slot 0, not to the hash-tagged real
+	// keys' slot. And every key a script gets is checked against the ACL user's
+	// key patterns: an empty key doesn't match a pattern on the prefix, the
+	// placeholder starts with the prefix like every other key.
+	nilKey := e.buildKey(s.shard, ch, ":nil:")
+	if streamKey == "" {
+		streamKey = nilKey
+	}
+	if metaKey == "" {
+		metaKey = nilKey
+	}
+	if resultKey == "" {
+		resultKey = nilKey
+	}
+	if stateHashKey == "" {
+		stateHashKey = nilKey
+	}
+	if stateOrderKey == "" {
+		stateOrderKey = nilKey
+	}
+	if stateExpireKey == "" {
+		stateExpireKey = nilKey
+	}
+	if stateMetaKey == "" {
+		stateMetaKey = nilKey
+	}
+	if cleanupRegKey == "" {
+		cleanupRegKey = nilKey
 	}
 
 	// Pre-compute per-key version field names for Lua.
@@ -731,10 +845,11 @@ func (e *RedisMapBroker) Publish(ctx context.Context, ch string, key string, opt
 		versionEpochField = "ve:" + key
 	}
 
-	replies, err := e.addScript.Exec(ctx, shardClient,
+	replies, err := e.execLineage(ctx, s.shard, e.addScript,
 		[]string{
 			streamKey, metaKey, resultKey, stateHashKey, stateOrderKey, stateExpireKey,
-			stateMetaKey, cleanupRegKey,
+			stateMetaKey, cleanupRegKey, e.lineageKey(s.shard, e.metaKey(s.shard, ch)),
+			e.removedKey(s.shard, ch), e.removedOrderKey(s.shard, ch), e.tagsKey(s.shard, ch),
 		},
 		[]string{
 			key,                                // message_key
@@ -763,19 +878,24 @@ func (e *RedisMapBroker) Publish(ctx context.Context, ch string, key string, opt
 			versionField,                         // version_field (pre-computed "v:KEY" or "")
 			versionEpochField,                    // version_epoch_field (pre-computed "ve:KEY" or "")
 			strconv.FormatInt(now, 10),           // now (current time in milliseconds)
+			"0",                                  // copy_entry_tags
+			e.initialMetaTTL(chOpts),             // empty meta TTL (made permanent again)
+			"0",                                  // removed_version_ttl
+			encodedTags,                          // tags, to compare with the replaced entry's
+			millis(redisStateTTL(chOpts)),        // state_expire
 		},
 	).ToArray()
 	if err != nil {
 		return MapUpdateResult{}, err
 	}
 
-	return parseAddScriptResult(replies)
+	res, err := parseAddScriptResult(replies)
+	return e.observeUpdate(s.shard, ch, res, err)
 }
 
 // Remove removes a key from keyed state state.
 func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts MapRemoveOptions) (MapUpdateResult, error) {
 	s := e.getShard(ch)
-	shardClient := s.shard.client
 
 	// Resolve channel options once for this operation.
 	chOpts, err := ResolveAndValidateMapChannelOptions(e.node.config.Map.GetMapChannelOptions, ch)
@@ -787,6 +907,9 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 	if chOpts.Mode.IsEphemeral() {
 		if opts.ExpectedPosition != nil {
 			return MapUpdateResult{}, errors.New("CAS (ExpectedPosition) requires recoverable or persistent mode")
+		}
+		if opts.Version > 0 {
+			return MapUpdateResult{}, errors.New("version-based dedup requires recoverable or persistent mode")
 		}
 	}
 
@@ -861,9 +984,9 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 		expectedEpoch = opts.ExpectedPosition.Epoch
 	}
 
-	// Compute slot-aligned nil key for unused KEYS in cluster mode (see Publish for details).
-	nilKey := ""
-	stateOrderKey := ""
+	// A placeholder for unused KEYS (see Publish for details).
+	nilKey := e.buildKey(s.shard, ch, ":nil:")
+	stateOrderKey := nilKey
 	// Removing a key must move the channel's cleanup registration to the next
 	// expiry, or drop it with the last key: a registration left behind points
 	// the cleanup worker at entries that are gone.
@@ -873,24 +996,20 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 		cleanupRegKey = e.cleanupRegistrationKeyForChannel(s.shard, ch)
 		channelForCleanup = ch
 	}
-	if s.shard.isCluster {
-		nilKey = e.buildKey(s.shard, ch, ":nil:")
-		if resultKey == "" {
-			resultKey = nilKey
-		}
-		stateOrderKey = nilKey
-		if cleanupRegKey == "" {
-			cleanupRegKey = nilKey
-		}
-		if streamKey == "" {
-			streamKey = nilKey
-		}
-		if metaKey == "" {
-			metaKey = nilKey
-		}
-		if stateMetaKey == "" {
-			stateMetaKey = nilKey
-		}
+	if resultKey == "" {
+		resultKey = nilKey
+	}
+	if cleanupRegKey == "" {
+		cleanupRegKey = nilKey
+	}
+	if streamKey == "" {
+		streamKey = nilKey
+	}
+	if metaKey == "" {
+		metaKey = nilKey
+	}
+	if stateMetaKey == "" {
+		stateMetaKey = nilKey
 	}
 
 	// Pre-compute per-key version field names for cleanup on remove.
@@ -900,7 +1019,7 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 		versionEpochField = "ve:" + key
 	}
 
-	replies, err := e.addScript.Exec(ctx, shardClient,
+	replies, err := e.execLineage(ctx, s.shard, e.addScript,
 		[]string{
 			streamKey, metaKey, resultKey,
 			stateHashKey,
@@ -908,6 +1027,8 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 			stateExpireKey,
 			stateMetaKey,
 			cleanupRegKey,
+			e.lineageKey(s.shard, e.metaKey(s.shard, ch)),
+			e.removedKey(s.shard, ch), e.removedOrderKey(s.shard, ch), e.tagsKey(s.shard, ch),
 		},
 		[]string{
 			key,                             // message_key
@@ -919,29 +1040,36 @@ func (e *RedisMapBroker) Remove(ctx context.Context, ch string, key string, opts
 			epoch.Generate(), // new_epoch_if_empty
 			publishCommand,
 			resultExpire, // result_key_expire
-			"0", "0", "", // use_delta, version, version_epoch
-			"1",                        // is_leave (this triggers removal)
-			"0",                        // score
-			"0",                        // map_member_ttl
-			"0",                        // use_hpexpire
-			channelForCleanup,          // channel_for_cleanup (for cleanup registration)
-			"",                         // key_mode (not used for unpublish)
-			"0",                        // refresh_ttl_on_suppress (not used for unpublish)
-			expectedOffset,             // expected_offset (for CAS)
-			expectedEpoch,              // expected_epoch (for CAS)
-			"",                         // state_payload (not used for unpublish)
-			nilKey,                     // nil_key (slot-aligned placeholder for unused KEYS)
-			versionField,               // version_field (pre-computed "v:KEY" or "")
-			versionEpochField,          // version_epoch_field (pre-computed "ve:KEY" or "")
-			strconv.FormatInt(now, 10), // now (current time in milliseconds)
-			copyEntryTags,              // copy_entry_tags (publish with the removed entry's tags)
+			"0",          // use_delta
+			strconv.FormatUint(opts.Version, 10),
+			opts.VersionEpoch,
+			"1",                           // is_leave (this triggers removal)
+			"0",                           // score
+			"0",                           // map_member_ttl
+			"0",                           // use_hpexpire
+			channelForCleanup,             // channel_for_cleanup (for cleanup registration)
+			"",                            // key_mode (not used for unpublish)
+			"0",                           // refresh_ttl_on_suppress (not used for unpublish)
+			expectedOffset,                // expected_offset (for CAS)
+			expectedEpoch,                 // expected_epoch (for CAS)
+			"",                            // state_payload (not used for unpublish)
+			nilKey,                        // nil_key (slot-aligned placeholder for unused KEYS)
+			versionField,                  // version_field (pre-computed "v:KEY" or "")
+			versionEpochField,             // version_epoch_field (pre-computed "ve:KEY" or "")
+			strconv.FormatInt(now, 10),    // now (current time in milliseconds)
+			copyEntryTags,                 // copy_entry_tags (publish with the removed entry's tags)
+			e.initialMetaTTL(chOpts),      // empty meta TTL (made permanent again)
+			millis(removedVersionTTL),     // removed_version_ttl
+			"",                            // tags (not used for unpublish)
+			millis(redisStateTTL(chOpts)), // state_expire
 		},
 	).ToArray()
 	if err != nil {
 		return MapUpdateResult{}, err
 	}
 
-	return parseAddScriptResult(replies)
+	res, err := parseAddScriptResult(replies)
+	return e.observeUpdate(s.shard, ch, res, err)
 }
 
 // ReadState retrieves state entries with per-entry revisions for a channel.
@@ -1042,7 +1170,7 @@ func (e *RedisMapBroker) readSingleKeyWithOpts(ctx context.Context, ch string, o
 	// Execute HGET and metadata read in pipeline
 	cmds := make([]rueidis.Completed, 0, 2)
 	cmds = append(cmds, shardClient.B().Hget().Key(stateHashKey).Field(opts.Key).Build())
-	cmds = append(cmds, shardClient.B().Hmget().Key(metaKey).Field("s", "e").Build())
+	cmds = append(cmds, shardClient.B().Hmget().Key(metaKey).Field("s", "e", "w", "i").Build())
 
 	results := shardClient.DoMulti(ctx, cmds...)
 
@@ -1097,12 +1225,8 @@ func (e *RedisMapBroker) readSingleKeyWithOpts(ctx context.Context, ch string, o
 
 func (e *RedisMapBroker) readUnorderedState(ctx context.Context, ch string, opts MapReadStateOptions, chOpts MapChannelOptions) (MapStateResult, error) {
 	s := e.getShard(ch)
-	shardClient := s.shard.client
 
-	stateTTL := "0"
-	if chOpts.MetaTTL > 0 {
-		stateTTL = millis(chOpts.MetaTTL)
-	}
+	stateTTL := millis(redisStateTTL(chOpts))
 
 	// Cursor must be "0" to start for Redis HSCAN
 	cursor := opts.Cursor
@@ -1122,12 +1246,14 @@ func (e *RedisMapBroker) readUnorderedState(ctx context.Context, ch string, opts
 		luaLimit = 0
 	}
 
-	replies, err := e.readUnorderedScript.Exec(ctx, shardClient,
+	replies, err := e.execLineage(ctx, s.shard, e.readUnorderedScript,
 		[]string{
 			e.stateHashKey(s.shard, ch),
 			e.stateExpireKey(s.shard, ch),
 			e.metaKey(s.shard, ch),
 			e.stateMetaKey(s.shard, ch),
+			e.lineageKey(s.shard, e.metaKey(s.shard, ch)),
+			e.streamKey(s.shard, ch),
 		},
 		[]string{
 			cursor,
@@ -1136,6 +1262,9 @@ func (e *RedisMapBroker) readUnorderedState(ctx context.Context, ch string, opts
 			millis(chOpts.MetaTTL),
 			stateTTL,
 			streamlessFlag,
+			e.initialMetaTTL(chOpts),
+			e.belowHalf(chOpts.MetaTTL),
+			epoch.Generate(), // the epoch of a meta the read creates
 		},
 	).ToArray()
 	if err != nil {
@@ -1150,6 +1279,7 @@ func (e *RedisMapBroker) readUnorderedState(ctx context.Context, ch string, opts
 		return MapStateResult{}, err
 	}
 	streamEpoch, _ := replies[1].ToString()
+	streamEpoch = e.lin(s.shard).epochExt("map", e.conf.Name, e.metaKey(s.shard, ch), streamEpoch)
 	nextCursor, _ := replies[2].ToString()
 	if nextCursor == "0" {
 		nextCursor = "" // Convert Redis HSCAN "0" (complete) to empty string
@@ -1347,12 +1477,8 @@ func (e *RedisMapBroker) readUnorderedState(ctx context.Context, ch string, opts
 // Cursor format: "score\x00key" to ensure no entries are skipped during concurrent modifications.
 func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts MapReadStateOptions, chOpts MapChannelOptions) (MapStateResult, error) {
 	s := e.getShard(ch)
-	shardClient := s.shard.client
 
-	stateTTL := "0"
-	if chOpts.MetaTTL > 0 {
-		stateTTL = millis(chOpts.MetaTTL)
-	}
+	stateTTL := millis(redisStateTTL(chOpts))
 
 	// Parse cursor: "score\x00key" format
 	cursorScore := ""
@@ -1377,13 +1503,15 @@ func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts M
 		ascFlag = "1"
 	}
 
-	replies, err := e.readOrderedScript.Exec(ctx, shardClient,
+	replies, err := e.execLineage(ctx, s.shard, e.readOrderedScript,
 		[]string{
 			e.stateHashKey(s.shard, ch),
 			e.stateOrderKey(s.shard, ch),
 			e.stateExpireKey(s.shard, ch),
 			e.metaKey(s.shard, ch),
 			e.stateMetaKey(s.shard, ch),
+			e.lineageKey(s.shard, e.metaKey(s.shard, ch)),
+			e.streamKey(s.shard, ch),
 		},
 		[]string{
 			strconv.Itoa(luaLimit), // ARGV[1] = limit
@@ -1394,6 +1522,9 @@ func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts M
 			stateTTL,                                      // ARGV[6] = state_ttl
 			streamlessFlag,                                // ARGV[7] = streamless
 			ascFlag,                                       // ARGV[8] = asc ("1" = ascending, "0" = descending)
+			e.initialMetaTTL(chOpts),                      // ARGV[9] = empty meta TTL
+			e.belowHalf(chOpts.MetaTTL),                   // ARGV[10] = extend below half
+			epoch.Generate(),                              // ARGV[11] = new_epoch_if_empty
 		},
 	).ToArray()
 	if err != nil {
@@ -1408,6 +1539,7 @@ func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts M
 		return MapStateResult{}, err
 	}
 	streamEpoch, _ := replies[1].ToString()
+	streamEpoch = e.lin(s.shard).epochExt("map", e.conf.Name, e.metaKey(s.shard, ch), streamEpoch)
 	keysArr, _ := replies[2].ToArray()
 	valuesArr, _ := replies[3].ToArray()
 	nextCursorScore, _ := replies[4].ToString()
@@ -1529,7 +1661,7 @@ func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts M
 //			strconv.Itoa(limit),
 //			reverse,
 //			metaExpire,
-//			e.node.ID(),
+//			epoch.Generate(),
 //		},
 //		func(r *bufio.Reader) error {
 //			rr := resp.NewReader(r)
@@ -1736,7 +1868,7 @@ func (e *RedisMapBroker) readOrderedState(ctx context.Context, ch string, opts M
 //		ctx,
 //		s.shard.client,
 //		[]string{e.metaKey(s.shard, ch)},
-//		[]string{metaExpire, e.node.ID()},
+//		[]string{metaExpire, epoch.Generate()},
 //		func(r *bufio.Reader) error {
 //			rr := resp.NewReader(r)
 //
@@ -1943,7 +2075,9 @@ func (e *RedisMapBroker) ReadStream(ctx context.Context, ch string, opts MapRead
 	var offset string
 	if opts.Filter.Since != nil {
 		if opts.Filter.Reverse {
-			if opts.Filter.Since.Offset == 0 {
+			if opts.Filter.Since.Offset <= 1 {
+				// Nothing is before the first offset. The script can't be asked for it:
+				// it takes offset 0 as no position and starts from the top.
 				includePubs = false
 			} else {
 				offset = strconv.FormatUint(opts.Filter.Since.Offset-1, 10)
@@ -1982,15 +2116,17 @@ func (e *RedisMapBroker) ReadStream(ctx context.Context, ch string, opts MapRead
 		includePubsStr = "1"
 	}
 
-	replies, err := e.readStreamScript.Exec(ctx, s.shard.client,
-		[]string{e.streamKey(s.shard, ch), e.metaKey(s.shard, ch)},
+	replies, err := e.execLineage(ctx, s.shard, e.readStreamScript,
+		[]string{e.streamKey(s.shard, ch), e.metaKey(s.shard, ch), e.stateMetaKey(s.shard, ch), e.lineageKey(s.shard, e.metaKey(s.shard, ch))},
 		[]string{
 			includePubsStr,
 			offset,
 			strconv.Itoa(limit),
 			reverse,
 			metaExpire,
-			e.node.ID(),
+			epoch.Generate(), // new_epoch_if_empty
+			e.initialMetaTTL(chOpts),
+			e.belowHalf(chOpts.MetaTTL),
 		},
 	).ToArray()
 	if err != nil {
@@ -2010,6 +2146,7 @@ func (e *RedisMapBroker) ReadStream(ctx context.Context, ch string, opts MapRead
 	if err != nil {
 		return MapStreamResult{}, fmt.Errorf("could not parse epoch: %w", err)
 	}
+	epoch = e.lin(s.shard).epochExt("map", e.conf.Name, e.metaKey(s.shard, ch), epoch)
 
 	// Validate epoch if provided in Since filter.
 	if opts.Filter.Since != nil && opts.Filter.Since.Epoch != "" && opts.Filter.Since.Epoch != epoch {
@@ -2085,6 +2222,8 @@ func (e *RedisMapBroker) ReadStream(ctx context.Context, ch string, opts MapRead
 			Key:     protoPub.GetKey(),
 			Removed: protoPub.GetRemoved(),
 			Score:   protoPub.GetScore(),
+
+			PrevTags: prevTagsFromProto(&protoPub),
 		}
 	}
 	return MapStreamResult{Publications: pubs, Position: streamPos}, nil
@@ -2137,9 +2276,9 @@ func (e *RedisMapBroker) ReadStream2(ctx context.Context, ch string, opts MapRea
 	}
 
 	// 2. Call 1: Get metadata using new simpler Lua script
-	metaReplies, err := e.readMetaScript.Exec(ctx, s.shard.client,
-		[]string{e.metaKey(s.shard, ch)},
-		[]string{metaExpire, e.node.ID()},
+	metaReplies, err := e.execLineage(ctx, s.shard, e.readMetaScript,
+		[]string{e.metaKey(s.shard, ch), e.streamKey(s.shard, ch), e.stateMetaKey(s.shard, ch), e.lineageKey(s.shard, e.metaKey(s.shard, ch))},
+		[]string{metaExpire, epoch.Generate(), e.initialMetaTTL(chOpts), e.belowHalf(chOpts.MetaTTL)},
 	).ToArray()
 	if err != nil {
 		return MapStreamResult{}, err
@@ -2158,6 +2297,7 @@ func (e *RedisMapBroker) ReadStream2(ctx context.Context, ch string, opts MapRea
 	if err != nil {
 		return MapStreamResult{}, fmt.Errorf("could not parse epoch: %w", err)
 	}
+	epoch = e.lin(s.shard).epochExt("map", e.conf.Name, e.metaKey(s.shard, ch), epoch)
 
 	// Validate epoch if provided in Since filter.
 	if opts.Filter.Since != nil && opts.Filter.Since.Epoch != "" && opts.Filter.Since.Epoch != epoch {
@@ -2264,6 +2404,8 @@ func (e *RedisMapBroker) ReadStream2(ctx context.Context, ch string, opts MapRea
 			Removed: protoPub.GetRemoved(),
 			Channel: protoPub.GetChannel(),
 			Score:   protoPub.GetScore(),
+
+			PrevTags: prevTagsFromProto(&protoPub),
 		})
 	}
 
@@ -2324,6 +2466,10 @@ func (e *RedisMapBroker) RegisterEventHandler(h BrokerEventHandler) error {
 		if err := wrapper.pubSubRunner.run(wrapper, h); err != nil {
 			return err
 		}
+		l := e.lin(wrapper.shard)
+		e.reports.start(func(ctx context.Context) {
+			l.reportEnvironment(ctx, e.node, "map_broker", e.conf.Name, e.conf.DetectLostWrites, e.conf.DetectLostWritesWithInfo)
+		})
 	}
 	for i := 0; i < len(e.shards); i++ {
 		for j := 0; j < len(e.shards[i].pubSubStartChannels); j++ {
@@ -2441,57 +2587,6 @@ const cleanupChannelBatchSize = 10000
 // network round-trip overhead from N sequential calls to ~N/concurrency batches.
 const cleanupChannelConcurrency = 64
 
-// runCleanupLagWorker periodically checks the oldest expired entry across all
-// cleanup ZSETs and reports it as a lag metric. This runs in a separate goroutine
-// to avoid adding extra Redis calls to the hot cleanup path.
-func (e *RedisMapBroker) runCleanupLagWorker(ctx context.Context) {
-	interval := e.conf.CleanupInterval
-	if interval <= 0 {
-		interval = time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-e.closeCh:
-			return
-		case <-ticker.C:
-			e.updateCleanupLag(ctx)
-		}
-	}
-}
-
-func (e *RedisMapBroker) updateCleanupLag(ctx context.Context) {
-	if e.node.metrics == nil {
-		return
-	}
-	now := time.Now().UnixMilli()
-	var maxLagMs int64
-
-	for _, wrapper := range e.shards {
-		shard := wrapper.shard
-		for _, cleanupKey := range e.cleanupRegistrationKeys(shard) {
-			cmd := shard.client.B().Arbitrary("ZRANGE").Keys(cleanupKey).Args("0", "0", "WITHSCORES").Build()
-			if arr, err := shard.client.Do(ctx, cmd).AsStrSlice(); err == nil && len(arr) >= 2 {
-				if oldestScore, parseErr := strconv.ParseFloat(arr[1], 64); parseErr == nil {
-					if lagMs := now - int64(oldestScore); lagMs > maxLagMs {
-						maxLagMs = lagMs
-					}
-				}
-			}
-		}
-	}
-
-	if maxLagMs > 0 {
-		e.node.metrics.setMapBrokerCleanupLag(e.conf.Name, float64(maxLagMs)/1000.0)
-	} else {
-		e.node.metrics.setMapBrokerCleanupLag(e.conf.Name, 0)
-	}
-}
-
 // runCleanupWorker runs the background cleanup worker that generates LEAVE events
 // for expired presence entries. This ensures guaranteed delivery of LEAVE events
 // even when clients disconnect without explicit leave.
@@ -2519,6 +2614,20 @@ func (e *RedisMapBroker) runCleanupWorker(ctx context.Context) {
 func (e *RedisMapBroker) runCleanupCycle(ctx context.Context) {
 	now := time.Now().UnixMilli()
 
+	// The lag metric is the oldest registration due among the partitions read
+	// in this cycle. It is set as each shard is read, before the cleanup: a
+	// long cleanup is when the lag matters.
+	var lagMu sync.Mutex
+	var maxLagMs int64
+	onLag := func(lagMs int64) {
+		lagMu.Lock()
+		defer lagMu.Unlock()
+		maxLagMs = max(maxLagMs, lagMs)
+		if e.node.metrics != nil {
+			e.node.metrics.setMapBrokerCleanupLag(e.conf.Name, float64(maxLagMs)/1000.0)
+		}
+	}
+
 	var wg sync.WaitGroup
 	for _, wrapper := range e.shards {
 		if ctx.Err() != nil {
@@ -2528,84 +2637,99 @@ func (e *RedisMapBroker) runCleanupCycle(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e.cleanupShard(ctx, shard, now)
+			e.cleanupShard(ctx, shard, now, onLag)
 		}()
 	}
 	wg.Wait()
 }
 
-// cleanupShard processes all partitions within a shard in parallel.
-func (e *RedisMapBroker) cleanupShard(ctx context.Context, shard *RedisShard, now int64) {
-	cleanupKeys := e.cleanupRegistrationKeys(shard)
+// cleanupKeysNow returns the cleanup registration keys of a shard this node
+// reads in this cleanup cycle (see redis_shared_reads.go).
+func (e *RedisMapBroker) cleanupKeysNow(s *RedisShard) []string {
+	return slices.DeleteFunc(e.cleanupRegistrationKeys(s), func(string) bool {
+		return !e.node.sharedReadTurn()
+	})
+}
+
+// cleanupShard processes the partitions of a shard this node reads now
+// (cleanupKeysNow): reads them in one pipeline per Redis node, then cleans up
+// those with expired entries in parallel.
+func (e *RedisMapBroker) cleanupShard(ctx context.Context, shard *RedisShard, now int64, onLag func(lagMs int64)) {
+	cleanupKeys := e.cleanupKeysNow(shard)
+	if len(cleanupKeys) == 0 {
+		onLag(0)
+		return
+	}
+	cmds := make(rueidis.Commands, 0, len(cleanupKeys))
+	for _, key := range cleanupKeys {
+		cmds = append(cmds, cleanupReadCommand(shard.client, key, now))
+	}
+	due := make([][]string, len(cleanupKeys))
+	var lagMs int64
+	var failed int
+	var firstErr error
+	for i, res := range shard.client.DoMulti(ctx, cmds...) {
+		channels, oldest, err := parseCleanupRead(res)
+		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if len(channels) > 0 {
+			due[i] = channels
+			lagMs = max(lagMs, now-oldest)
+		}
+	}
+	if failed > 0 {
+		e.cleanupReadFailed(firstErr, failed)
+	}
+	if failed < len(cleanupKeys) {
+		onLag(lagMs)
+	}
 
 	var wg sync.WaitGroup
-	for _, cleanupKey := range cleanupKeys {
-		if ctx.Err() != nil {
-			return
+	for i, channels := range due {
+		if len(channels) == 0 {
+			continue
 		}
 		wg.Add(1)
-		go func(key string) {
+		go func(key string, channels []string) {
 			defer wg.Done()
-			e.cleanupPartition(ctx, shard, key, now)
-		}(cleanupKey)
+			e.cleanupChannels(ctx, shard, channels, key, now)
+			if len(channels) == cleanupChannelBatchSize {
+				e.cleanupPartition(ctx, shard, key, now)
+			}
+		}(cleanupKeys[i], channels)
 	}
 	wg.Wait()
 }
 
+func (e *RedisMapBroker) cleanupReadFailed(err error, partitions int) {
+	if e.node.logEnabled(LogLevelError) {
+		e.node.logger.log(newLogEntry(LogLevelError, "cleanup: failed to get channels", map[string]any{
+			"error": err.Error(), "partitions": partitions,
+		}))
+	}
+	if e.node.metrics != nil {
+		e.node.metrics.incMapBrokerCleanupErrors(e.conf.Name)
+	}
+}
+
 // cleanupPartition processes all expired channels within a single partition.
 // It loops until all expired channels are handled (no artificial cap).
-// Within each batch, channels are processed concurrently for pipelining.
 func (e *RedisMapBroker) cleanupPartition(ctx context.Context, shard *RedisShard, cleanupKey string, now int64) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-
-		channels, err := e.getChannelsForCleanup(ctx, shard.client, cleanupKey, now)
+		channels, _, err := parseCleanupRead(shard.client.Do(ctx, cleanupReadCommand(shard.client, cleanupKey, now)))
 		if err != nil {
-			if e.node.logEnabled(LogLevelError) {
-				e.node.logger.log(newLogEntry(LogLevelError, "cleanup: failed to get channels", map[string]any{
-					"error": err.Error(),
-				}))
-			}
-			if e.node.metrics != nil {
-				e.node.metrics.incMapBrokerCleanupErrors(e.conf.Name)
-			}
+			e.cleanupReadFailed(err, 1)
 			return
 		}
-		if len(channels) == 0 {
-			return
-		}
-
-		// Process channels concurrently. Goroutines pipeline over rueidis's
-		// multiplexed connection, turning N sequential round-trips into
-		// ~N/cleanupChannelConcurrency pipelined batches.
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, cleanupChannelConcurrency)
-		for _, ch := range channels {
-			if ctx.Err() != nil {
-				break
-			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(ch string) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				if err := e.cleanupChannel(ctx, shard, ch, cleanupKey, now); err != nil {
-					if e.node.logEnabled(LogLevelError) {
-						e.node.logger.log(newLogEntry(LogLevelError, "cleanup: failed to cleanup channel", map[string]any{
-							"channel": ch,
-							"error":   err.Error(),
-						}))
-					}
-					if e.node.metrics != nil {
-						e.node.metrics.incMapBrokerCleanupErrors(e.conf.Name)
-					}
-				}
-			}(ch)
-		}
-		wg.Wait()
-
+		e.cleanupChannels(ctx, shard, channels, cleanupKey, now)
 		// A partial batch held every channel due at now. Channels still due
 		// are left for the next cycle, which reads the time again.
 		if len(channels) < cleanupChannelBatchSize {
@@ -2614,14 +2738,55 @@ func (e *RedisMapBroker) cleanupPartition(ctx context.Context, shard *RedisShard
 	}
 }
 
-// getChannelsForCleanup returns channels that have expired entries (score <= now).
-func (e *RedisMapBroker) getChannelsForCleanup(ctx context.Context, client rueidis.Client, cleanupKey string, now int64) ([]string, error) {
-	cmd := client.B().Zrangebyscore().Key(cleanupKey).Min("0").Max(strconv.FormatInt(now, 10)).Limit(0, cleanupChannelBatchSize).Build()
-	result, err := client.Do(ctx, cmd).AsStrSlice()
-	if err != nil {
-		return nil, err
+// cleanupChannels cleans up channels of one partition concurrently: goroutines
+// pipeline over rueidis's multiplexed connection, turning N sequential
+// round-trips into ~N/cleanupChannelConcurrency pipelined batches.
+func (e *RedisMapBroker) cleanupChannels(ctx context.Context, shard *RedisShard, channels []string, cleanupKey string, now int64) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, cleanupChannelConcurrency)
+	for _, ch := range channels {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(ch string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := e.cleanupChannel(ctx, shard, ch, cleanupKey, now); err != nil {
+				if e.node.logEnabled(LogLevelError) {
+					e.node.logger.log(newLogEntry(LogLevelError, "cleanup: failed to cleanup channel", map[string]any{
+						"channel": ch,
+						"error":   err.Error(),
+					}))
+				}
+				if e.node.metrics != nil {
+					e.node.metrics.incMapBrokerCleanupErrors(e.conf.Name)
+				}
+			}
+		}(ch)
 	}
-	return result, nil
+	wg.Wait()
+}
+
+// cleanupReadCommand reads the channels of a partition with expired entries
+// (score <= now), the longest expired first.
+func cleanupReadCommand(client rueidis.Client, cleanupKey string, now int64) rueidis.Completed {
+	return client.B().Zrangebyscore().Key(cleanupKey).Min("0").Max(strconv.FormatInt(now, 10)).
+		Withscores().Limit(0, cleanupChannelBatchSize).Build()
+}
+
+// parseCleanupRead returns the channels read and the earliest expiry (Unix ms).
+func parseCleanupRead(res rueidis.RedisResult) (channels []string, oldest int64, err error) {
+	scores, err := res.AsZScores()
+	if err != nil || len(scores) == 0 {
+		return nil, 0, err
+	}
+	channels = make([]string, len(scores))
+	for i, z := range scores {
+		channels[i] = z.Member
+	}
+	return channels, int64(scores[0].Score), nil
 }
 
 // cleanupChannel runs the 2-phase cleanup for a single channel:
@@ -2792,7 +2957,7 @@ func (e *RedisMapBroker) batchRemoveExpired(ctx context.Context, shard *RedisSha
 		strconv.Itoa(chOpts.StreamSize), // ARGV[4]: stream_size
 		millis(chOpts.StreamTTL),        // ARGV[5]: stream_ttl
 		metaExpire,                      // ARGV[6]: meta_expire
-		e.node.ID(),                     // ARGV[7]: new_epoch_if_empty
+		epoch.Generate(),                // ARGV[7]: new_epoch_if_empty
 		ch,                              // ARGV[8]: channel_for_cleanup
 		streamlessFlag,                  // ARGV[9]: streamless
 	)
@@ -2800,15 +2965,17 @@ func (e *RedisMapBroker) batchRemoveExpired(ctx context.Context, shard *RedisSha
 		argv = append(argv, r.key, convert.BytesToString(r.payload), r.expireScore)
 	}
 
-	result, err := e.batchRemoveScript.Exec(ctx, shard.client,
+	result, err := e.execLineage(ctx, shard, e.batchRemoveScript,
 		[]string{
-			e.stateHashKey(shard, ch),   // KEYS[1]
-			e.stateExpireKey(shard, ch), // KEYS[2]
-			e.streamKey(shard, ch),      // KEYS[3]
-			e.metaKey(shard, ch),        // KEYS[4]
-			cleanupKey,                  // KEYS[5]
-			e.stateOrderKey(shard, ch),  // KEYS[6]
-			e.stateMetaKey(shard, ch),   // KEYS[7]
+			e.stateHashKey(shard, ch),                 // KEYS[1]
+			e.stateExpireKey(shard, ch),               // KEYS[2]
+			e.streamKey(shard, ch),                    // KEYS[3]
+			e.metaKey(shard, ch),                      // KEYS[4]
+			cleanupKey,                                // KEYS[5]
+			e.stateOrderKey(shard, ch),                // KEYS[6]
+			e.stateMetaKey(shard, ch),                 // KEYS[7]
+			e.lineageKey(shard, e.metaKey(shard, ch)), // KEYS[8]
+			e.tagsKey(shard, ch),                      // KEYS[9]
 		},
 		argv,
 	).ToArray()
@@ -2822,13 +2989,19 @@ func (e *RedisMapBroker) batchRemoveExpired(ctx context.Context, shard *RedisSha
 			}
 		}
 	}
+	if len(result) > 2 {
+		// The epoch is unused here; the hook counts a lineage reset.
+		if epoch, err := result[2].ToString(); err == nil {
+			_ = e.lin(shard).epochExt("map", e.conf.Name, "", epoch)
+		}
+	}
 	return nil
 }
 
 // makePubSubCallbacks builds the pubSubCallbacks used by the pub/sub runner.
-func (e *RedisMapBroker) makePubSubCallbacks(s *brokerShardWrapper) pubSubCallbacks {
+func (e *RedisMapBroker) makePubSubCallbacks(s *brokerShardWrapper, handler BrokerEventHandler) pubSubCallbacks {
 	return pubSubCallbacks{
-		handleMessage: func(isCluster bool, handler BrokerEventHandler, ch string, data []byte) error {
+		handleMessage: func(isCluster bool, ch string, data []byte) error {
 			return e.handleRedisClientMessage(isCluster, handler, ch, data)
 		},
 		shardChannelID: func(clusterIdx, psIdx int, sharded bool) string {
@@ -2844,7 +3017,7 @@ func (e *RedisMapBroker) makePubSubCallbacks(s *brokerShardWrapper) pubSubCallba
 }
 
 func (e *RedisMapBroker) runPubSub(s *brokerShardWrapper, logFields map[string]any, eventHandler BrokerEventHandler, clusterShardIndex, psShardIndex int, useShardedPubSub bool, probeState *pubSubProbeState, startOnce func(error)) {
-	cb := e.makePubSubCallbacks(s)
+	cb := e.makePubSubCallbacks(s, eventHandler)
 	numPartitions := e.conf.NumShardedPubSubPartitions
 	if numPartitions == 0 {
 		numPartitions = 1
@@ -2858,6 +3031,7 @@ func (e *RedisMapBroker) runPubSub(s *brokerShardWrapper, logFields map[string]a
 		e.node,
 		e.conf.Name,
 		e.node.metrics.mapBrokerPubSub,
+		e.pubSubBudget,
 		e.conf.SubscribeOnReplica,
 		e.conf.pubSubProbeInterval,
 		probeState,
@@ -2866,7 +3040,6 @@ func (e *RedisMapBroker) runPubSub(s *brokerShardWrapper, logFields map[string]a
 		e.conf.numSubscribeShards,
 		numPartitions,
 		logFields,
-		eventHandler,
 		clusterShardIndex, psShardIndex,
 		useShardedPubSub,
 		startOnce,
@@ -2942,6 +3115,10 @@ func (e *RedisMapBroker) handleRedisClientMessage(isCluster bool, eventHandler B
 	if channel == "" {
 		return fmt.Errorf("unsupported channel: %s", chID)
 	}
+	if strings.IndexByte(epoch, pubsubEpochExt) >= 0 {
+		shard := e.getShard(channel).shard
+		epoch = e.lin(shard).epochExt("map", e.conf.Name, e.metaKey(shard, channel), epoch)
+	}
 
 	sp := StreamPosition{Offset: offset, Epoch: epoch}
 
@@ -2950,6 +3127,16 @@ func (e *RedisMapBroker) handleRedisClientMessage(isCluster bool, eventHandler B
 	err = protoPub.UnmarshalCF(protobuf)
 	if err != nil {
 		return fmt.Errorf("can not unmarshal value to Publication: %v", err)
+	}
+
+	if e.watermarks != nil {
+		var check *watermarkCheck
+		sp.Epoch, check = e.watermarks.observe(channel, epoch, offset, protoPub.Time, func() bool {
+			return e.node.hub.NumSubscribers(channel) > 0
+		})
+		if check != nil {
+			go e.checkReusedOffset(check)
+		}
 	}
 
 	if protoPub.Offset == 0 {
@@ -3181,6 +3368,9 @@ func (e *RedisMapBroker) Unsubscribe(channels ...string) error {
 	if len(channels) == 0 {
 		return nil
 	}
+	if e.watermarks != nil {
+		e.watermarks.forget(channels...)
+	}
 	if len(channels) == 1 {
 		return e.unsubscribe(e.getShard(channels[0]), channels[0])
 	}
@@ -3391,4 +3581,142 @@ func parseAddScriptResult(replies []rueidis.RedisMessage) (MapUpdateResult, erro
 		}
 	}
 	return result, nil
+}
+
+// execLineage runs a map meta script in the lineage mode of the shard (see
+// RedisBroker.execLineageScript).
+func (e *RedisMapBroker) execLineage(ctx context.Context, s *RedisShard, ls *lineageScript, keys, args []string) rueidis.RedisResult {
+	if !e.conf.DetectLostWrites {
+		resp := ls.lua(lineageNone).Exec(ctx, s.client, keys, args)
+		s.noteError(resp.Error())
+		return resp
+	}
+	mode, err := e.lin(s).mode(ctx, e.conf.DetectLostWritesWithInfo)
+	if err != nil {
+		return rueidis.NewErrorResult(err)
+	}
+	if mode == lineageGate {
+		return e.lin(s).exec(withLineageBroker(ctx, e.conf.Name), ls, keys, args)
+	}
+	var resp rueidis.RedisResult
+	if mode == lineageInfo {
+		resp = ls.lua(lineageInfo).Exec(ctx, s.client, keys, args)
+	} else {
+		resp = ls.lua(lineageNone).Exec(ctx, s.client, keys, args)
+	}
+	s.noteError(resp.Error())
+	return resp
+}
+
+// observeUpdate takes a map write's reply epoch through the lineage's
+// extension hook (see redisLineage.epochExt).
+func (e *RedisMapBroker) observeUpdate(s *RedisShard, ch string, res MapUpdateResult, err error) (MapUpdateResult, error) {
+	if err != nil {
+		return res, err
+	}
+	res.Position.Epoch = e.lin(s).epochExt("map", e.conf.Name, e.metaKey(s, ch), res.Position.Epoch)
+	return res, nil
+}
+
+// resetLostMapStreamSource gives a map whose server reused offsets of the
+// epoch ARGV[1] a new epoch ARGV[2], as a new lineage does: the change stream
+// is dropped, the state is what the server has and is kept, rebound to the new
+// epoch. ARGV[3]: the meta TTL in milliseconds (0: permanent).
+const resetLostMapStreamSource = `
+if redis.call("hget", KEYS[1], "e") ~= ARGV[1] then
+    return 0
+end
+local top = redis.call("hget", KEYS[1], "s")
+redis.call("del", KEYS[1], KEYS[2])
+redis.call("hset", KEYS[1], "e", ARGV[2])
+if top then
+    redis.call("hset", KEYS[1], "s", top)
+end
+if ARGV[3] ~= "0" then
+    redis.call("pexpire", KEYS[1], ARGV[3])
+end
+if redis.call("hget", KEYS[3], "epoch") == ARGV[1] then
+    redis.call("hset", KEYS[3], "epoch", ARGV[2])
+end
+return 1
+`
+
+// resetLostStream resets a map stream whose server reused offsets of the
+// epoch (see offsetWatermarks).
+func (e *RedisMapBroker) resetLostStream(ch string, lostEpoch string, offset uint64) {
+	s := e.getShard(ch).shard
+	if e.lin(s).gateMode() {
+		// The server lost writes: its lineage rotates, so every stream and map
+		// on it starts a new epoch (see RedisBroker.resetLostStream).
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := e.lin(s).rotateIfToken(withLineageBroker(ctx, e.conf.Name), e.metaKey(s, ch)); err != nil {
+			e.node.logger.log(newErrorLogEntry(err, "error rotating the lineage of a server that reused offsets", map[string]any{"broker_name": e.conf.Name, "channel": ch, "epoch": lostEpoch}))
+			return
+		}
+		e.node.logger.log(newLogEntry(LogLevelWarn, "Redis reused map stream offsets, writes were lost: every stream and map on the server starts a new epoch", map[string]any{"broker_name": e.conf.Name, "channel": ch, "epoch": lostEpoch, "offset": offset}))
+		return
+	}
+	chOpts, err := e.node.resolveMapChannelOptions(ch)
+	if err != nil {
+		return
+	}
+	reset, err := e.resetLostScript.Exec(context.Background(), s.client,
+		[]string{e.metaKey(s, ch), e.streamKey(s, ch), e.stateMetaKey(s, ch)},
+		[]string{lostEpoch, epoch.Generate(), millis(chOpts.MetaTTL)}).AsInt64()
+	if err != nil {
+		e.node.logger.log(newErrorLogEntry(err, "error resetting a map stream with reused offsets", map[string]any{"broker_name": e.conf.Name, "channel": ch, "epoch": lostEpoch}))
+		return
+	}
+	e.lin(s).countDetection(withLineageBroker(context.Background(), e.conf.Name), "reused_offset")
+	if reset == 1 {
+		e.lin(s).countEpochReset("map", e.conf.Name, "reused_offset")
+	}
+	e.node.logger.log(newLogEntry(LogLevelWarn, "Redis reused map stream offsets, writes were lost: stream reset", map[string]any{"broker_name": e.conf.Name, "channel": ch, "epoch": lostEpoch, "offset": offset, "reset": reset == 1}))
+}
+
+// checkReusedOffset verifies a suspect offset (see offsetWatermarks) and
+// reacts to a loss.
+func (e *RedisMapBroker) checkReusedOffset(c *watermarkCheck) {
+	s := e.getShard(c.ch).shard
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lost, err := verifyReusedOffset(ctx, s.client, e.streamKey(s, c.ch), e.metaKey(s, c.ch), c)
+	if err != nil {
+		e.node.logger.log(newErrorLogEntry(err, "error verifying a reused map stream offset", map[string]any{"channel": c.ch}))
+	}
+	e.watermarks.settle(c, lost)
+	if lost {
+		e.resetLostStream(c.ch, c.epoch, c.got)
+		e.node.resyncLocalSubscribers(c.ch)
+	}
+}
+
+// lineageKey returns the key a map meta script gets as its lineage key (see
+// RedisBroker.lineageKey).
+func (e *RedisMapBroker) lineageKey(s *RedisShard, metaKey string) string {
+	if !e.conf.DetectLostWrites {
+		return metaKey
+	}
+	return e.lin(s).tokenKey(metaKey)
+}
+
+// lin returns the broker's lineage on a shard (see redis_lineage.go).
+func (e *RedisMapBroker) lin(s *RedisShard) *redisLineage {
+	return s.lineageFor(e.conf.Prefix)
+}
+
+// initialMetaTTL is the TTL of a map meta without publications in milliseconds
+// ("0": off): MapChannelOptions.MetaTTLInitial, or Config.HistoryMetaTTLInitial.
+func (e *RedisMapBroker) initialMetaTTL(chOpts MapChannelOptions) string {
+	return millis(initialMetaTTLFor(chOpts.MetaTTLInitial, e.node.config.HistoryMetaTTLInitial))
+}
+
+// belowHalf tells map reads to extend the meta of a map without publications
+// only below half its TTL, see map_meta_expire and metaExtension.
+func (e *RedisMapBroker) belowHalf(metaTTL time.Duration) string {
+	if metaTTL == 0 || metaTTL >= 3*e.node.config.ClientChannelPositionCheckDelay {
+		return "1"
+	}
+	return "0"
 }

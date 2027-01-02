@@ -217,7 +217,7 @@ func TestRedisChannelStateRetryDelivery(t *testing.T) {
 	node := testStateNode(t)
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testChannelStateConfig(collector), 0, false, 6379)
 
-	require.NoError(t, pm.AddPresence("retry", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "retry", "client-1", ""))
 	require.Eventually(t, func() bool {
 		return len(collector.snapshot()) == 1
 	}, 10*time.Second, 10*time.Millisecond)
@@ -244,7 +244,7 @@ func TestRedisChannelStateStreamCap(t *testing.T) {
 
 	channels := []string{"cap-1", "cap-2", "cap-3", "cap-4", "cap-5"}
 	for _, ch := range channels {
-		require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	}
 	require.Equal(t, 2.0, metricValue(t, pm.state.metrics.eventsDropped.WithLabelValues("occupied")))
 	require.Equal(t, int64(3), testStreamLength(t, pm, 0))
@@ -478,7 +478,7 @@ func TestRedisChannelStateFailingDeliveryReturnsToSweep(t *testing.T) {
 	held, err := client.Do(context.Background(), client.B().Set().Key(string(pm.state.partitionKey(0, "lease"))).Value("other-owner").Nx().PxMilliseconds(60000).Build()).ToString()
 	require.NoError(t, err)
 	require.Equal(t, "OK", held)
-	require.NoError(t, pm.AddPresence("poison", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "poison", "client-1", ""))
 	part := &channelStatePartition{p: 0, shard: pm.shards[0]}
 	part.extendLease(time.Now(), time.Minute)
 
@@ -531,7 +531,7 @@ func TestRedisChannelStateTwoNodes(t *testing.T) {
 
 	const numChannels = 50
 	for i := 0; i < numChannels; i++ {
-		require.NoError(t, pm1.AddPresence("two-nodes-"+strconv.Itoa(i), "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm1, "two-nodes-"+strconv.Itoa(i), "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == numChannels
@@ -554,7 +554,7 @@ func TestRedisChannelStateTwoNodes(t *testing.T) {
 		return testOwnedPartitions(t, pm1) == 8
 	}, 2*testChannelStateLeaseTTL+time.Second, 10*time.Millisecond)
 
-	require.NoError(t, pm1.AddPresence("after-close", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm1, "after-close", "client-1", ""))
 	require.Eventually(t, func() bool {
 		for _, e := range eventsOfType(collector.snapshot(), ChannelStateOccupied) {
 			if e.Channel == "after-close" {
@@ -592,7 +592,7 @@ func TestRedisChannelStateCrashedWorkerPartitionsMove(t *testing.T) {
 
 	const numChannels = 16
 	for i := 0; i < numChannels; i++ {
-		require.NoError(t, pm1.AddPresence("crashed-"+strconv.Itoa(i), "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm1, "crashed-"+strconv.Itoa(i), "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == numChannels
@@ -643,7 +643,7 @@ func TestRedisChannelStateShardZeroOutage(t *testing.T) {
 		}
 		covered[p] = true
 		channels = append(channels, ch)
-		require.NoError(t, pm1.AddPresence(ch, "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm1, ch, "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == len(channels)
@@ -699,7 +699,7 @@ func TestRedisChannelStateHungShard(t *testing.T) {
 		}
 		covered[p] = true
 		channels = append(channels, ch)
-		require.NoError(t, pm.AddPresence(ch, "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm, ch, "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == len(channels)
@@ -825,7 +825,7 @@ func TestRedisChannelStateMixedNodes(t *testing.T) {
 		}
 		covered[p] = true
 		channels = append(channels, ch)
-		require.NoError(t, pm1.AddPresence(ch, "client-1", &ClientInfo{}))
+		require.NoError(t, testAddClient(pm1, ch, "client-1", ""))
 	}
 	require.Eventually(t, func() bool {
 		return len(eventsOfType(collector.snapshot(), ChannelStateOccupied)) == len(channels)
@@ -848,7 +848,7 @@ func TestRedisChannelStateClose(t *testing.T) {
 	})
 	require.NoError(t, err)
 	node.SetPresenceManager(pm)
-	require.NoError(t, pm.AddPresence("close", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "close", "client-1", ""))
 
 	leaseKeys := func() int {
 		client := pm.shards[0].client
@@ -935,7 +935,7 @@ func TestRedisChannelStateLostLeaseKeepsOneConsumer(t *testing.T) {
 	node := testStateNode(t)
 	pm := newTestRedisPresenceStateManager(t, node, getUniqueStatePrefix(), testBlockingChannelStateConfig(handler), 0, false, 6379)
 	t.Cleanup(handler.unblock)
-	require.NoError(t, pm.AddPresence("lost-lease", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "lost-lease", "client-1", ""))
 	require.Eventually(t, func() bool {
 		return handler.inFlight.Load() == 1
 	}, 3*testChannelStateLeaseTTL, 5*time.Millisecond)
@@ -963,7 +963,7 @@ func TestRedisChannelStateCloseReleasesWhileConsumerHangs(t *testing.T) {
 	prefix := getUniqueStatePrefix()
 	pm := newTestRedisPresenceStateManager(t, node, prefix, testBlockingChannelStateConfig(handler), 0, false, 6379)
 	t.Cleanup(handler.unblock)
-	require.NoError(t, pm.AddPresence("hung-close", "client-1", &ClientInfo{}))
+	require.NoError(t, testAddClient(pm, "hung-close", "client-1", ""))
 	require.Eventually(t, func() bool {
 		return handler.inFlight.Load() == 1
 	}, 3*testChannelStateLeaseTTL, 5*time.Millisecond)

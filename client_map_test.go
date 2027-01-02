@@ -42,7 +42,7 @@ func newTestNodeWithMapBroker(t *testing.T) (*Node, *MemoryMapBroker) {
 	err = node.Run()
 	require.NoError(t, err)
 
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -417,6 +417,42 @@ func TestMapSubscribe_DirectLive(t *testing.T) {
 	require.Equal(t, MapPhaseLive, result.Phase)
 	require.NotEmpty(t, result.Epoch)
 	require.Contains(t, client.channels, channel)
+}
+
+// A map subscription with PushJoinLeave receives joins and leaves (the hub
+// broadcasts them to its join/leave receivers only).
+func TestMapSubscribe_PushJoinLeave(t *testing.T) {
+	t.Parallel()
+	node, _ := newTestNodeWithMapBroker(t)
+	channel := "test_map_push_join_leave"
+
+	node.OnConnect(func(client *Client) {
+		client.OnSubscribe(func(e SubscribeEvent, cb SubscribeCallback) {
+			cb(SubscribeReply{
+				Options: SubscribeOptions{Type: SubscriptionTypeMap, PushJoinLeave: true},
+			}, nil)
+		})
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	transport := newTestTransport(cancel)
+	transport.sink = make(chan []byte, 100)
+	client := newTestConnectedClientWithTransport(t, ctx, node, transport, "user1")
+	result := subscribeMapClient(t, client, &protocol.SubscribeRequest{
+		Channel: channel,
+		Type:    int32(SubscriptionTypeMap),
+		Phase:   MapPhaseState,
+		Limit:   100,
+	})
+	require.Equal(t, MapPhaseLive, result.Phase)
+
+	require.NoError(t, node.hub.broadcastJoin(channel, &ClientInfo{ClientID: "joiner", UserID: "u2"}, ChannelBatchConfig{}))
+	seen, _ := waitMapSinkContains(t, transport.sink, `"join":`, "", 2*time.Second, 0)
+	require.True(t, seen, "no join push")
+	require.NoError(t, node.hub.broadcastLeave(channel, &ClientInfo{ClientID: "joiner", UserID: "u2"}, ChannelBatchConfig{}))
+	seen, _ = waitMapSinkContains(t, transport.sink, `"leave":`, "", 2*time.Second, 0)
+	require.True(t, seen, "no leave push")
 }
 
 func TestMapSubscribe_FullTwoPhase(t *testing.T) {
@@ -1480,7 +1516,7 @@ func TestMapSubscribe_StateToLive_DirectTransition(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -1556,7 +1592,7 @@ func TestMapSubscribe_StateToLive_WithStreamPublications(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -1628,7 +1664,7 @@ func TestMapSubscribe_StateToLive_Pagination_LastPageGoesLive(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -1722,7 +1758,7 @@ func TestMapSubscribe_StateToLive_PublishDuringPagination(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -1833,7 +1869,7 @@ func TestMapSubscribe_StateToLive_PublishDuringPagination_ManyPublishes(t *testi
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -2450,7 +2486,7 @@ func TestMapSubscribe_RecoveryMaxPublicationLimit(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -3071,6 +3107,20 @@ func TestMapSubscribe_CatchUpTimeout_PhaseTransition(t *testing.T) {
 	require.ErrorIs(t, err, DisconnectSlow)
 }
 
+// expireMapLoad makes a map load past a catch-up timeout of an hour. With a short
+// timeout instead, the timer which ends an abandoned streamless load would race
+// with the test.
+func expireMapLoad(t *testing.T, client *Client, channel string) {
+	t.Helper()
+	client.mu.Lock()
+	state, ok := client.mapSubscribing[channel]
+	if ok {
+		state.startedAt = time.Now().Add(-2 * time.Hour).UnixNano()
+	}
+	client.mu.Unlock()
+	require.True(t, ok)
+}
+
 func TestMapSubscribe_CatchUpTimeout_Sweep(t *testing.T) {
 	t.Parallel()
 	node, broker := newTestNodeWithMapBroker(t)
@@ -3079,7 +3129,7 @@ func TestMapSubscribe_CatchUpTimeout_Sweep(t *testing.T) {
 			Mode:                    MapModeEphemeral,
 			KeyTTL:                  60 * time.Second,
 			MinPageSize:             1,
-			SubscribeCatchUpTimeout: time.Nanosecond,
+			SubscribeCatchUpTimeout: time.Hour,
 		}
 	}
 
@@ -3121,11 +3171,8 @@ func TestMapSubscribe_CatchUpTimeout_Sweep(t *testing.T) {
 	})
 	require.NotEmpty(t, result.Cursor)
 
-	// Verify ch_a is in mapSubscribing.
-	client.mu.RLock()
-	_, hasA := client.mapSubscribing["ch_a"]
-	client.mu.RUnlock()
-	require.True(t, hasA)
+	// ch_a is in mapSubscribing.
+	expireMapLoad(t, client, "ch_a")
 
 	// Now start a fresh subscription on ch_b — this triggers sweep that should
 	// clean up expired ch_a state (but ch_b itself proceeds normally).
@@ -3139,7 +3186,7 @@ func TestMapSubscribe_CatchUpTimeout_Sweep(t *testing.T) {
 
 	// ch_a should have been swept.
 	client.mu.RLock()
-	_, hasA = client.mapSubscribing["ch_a"]
+	_, hasA := client.mapSubscribing["ch_a"]
 	client.mu.RUnlock()
 	require.False(t, hasA, "expired ch_a catch-up should be swept")
 }
@@ -3250,7 +3297,7 @@ func TestMapSubscribe_CatchUpTimeout_SweptForgotten(t *testing.T) {
 			Mode:                    MapModeEphemeral,
 			KeyTTL:                  60 * time.Second,
 			MinPageSize:             1,
-			SubscribeCatchUpTimeout: time.Nanosecond,
+			SubscribeCatchUpTimeout: time.Hour,
 		}
 	}
 	ctx := context.Background()
@@ -3275,6 +3322,8 @@ func TestMapSubscribe_CatchUpTimeout_SweptForgotten(t *testing.T) {
 			Limit:   1,
 		})
 		require.NotEmpty(t, result.Cursor)
+		// The next subscribe sweeps it.
+		expireMapLoad(t, client, ch)
 	}
 	client.mu.Lock()
 	_, sweptA := client.tracking.mapSubscribeSwept["ch_a"]
@@ -3334,7 +3383,7 @@ func TestMapSubscribe_CatchUpTimeout_SweptDuringStateRead(t *testing.T) {
 	blocking := &blockingStateMapBroker{MemoryMapBroker: mapBroker, blockChannel: "ch_a", entered: make(chan struct{}), release: make(chan struct{})}
 	node.SetMapBroker(blocking)
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 	ctx := context.Background()
 	for _, ch := range []string{"ch_a", "ch_b"} {
 		_, err := mapBroker.Publish(ctx, ch, "key1", MapPublishOptions{Data: []byte(`{"v":"data"}`)})
@@ -3984,7 +4033,7 @@ func TestMapSubscribe_StateToLive_EpochFlipDuringPagination(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	addCleanup(t, func() {
 		_ = node.Shutdown(context.Background())
 	})
 
@@ -4075,7 +4124,7 @@ func TestMapSubscribe_EpochInFirstPublication(t *testing.T) {
 	transport := newTestTransport(func() {})
 	transport.sink = make(chan []byte, 100)
 	newCtx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, err := newClient(newCtx, node, transport)
+	client, err := newClient(t, newCtx, node, transport)
 	require.NoError(t, err)
 	connectClientV2(t, client)
 
@@ -4326,9 +4375,7 @@ func TestStreamSubscribe_MapPresencePeriodicUpdate(t *testing.T) {
 	client.mu.RLock()
 	chCtx := client.channels["test_channel"]
 	client.mu.RUnlock()
-	attempted, err := client.updateChannelPresence("test_channel", chCtx)
-	require.NoError(t, err)
-	require.True(t, attempted)
+	require.NoError(t, client.updateChannelPresence("test_channel", chCtx))
 }
 
 // TestSharedPollSubscribe_WithMapPresence verifies that shared poll subscribe
@@ -4371,7 +4418,7 @@ func TestSharedPollSubscribe_WithMapPresence(t *testing.T) {
 
 	err = node.Run()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 
 	node.OnConnecting(func(ctx context.Context, e ConnectEvent) (ConnectReply, error) {
 		return ConnectReply{}, nil
@@ -4577,7 +4624,7 @@ func TestMapSubscribe_ServerTagsFilter_LiveDelivery(t *testing.T) {
 	transport.sink = make(chan []byte, 100)
 	transport.setProtocolVersion(ProtocolVersion2)
 	newCtx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 
 	result := subscribeMapClient(t, client, &protocol.SubscribeRequest{
@@ -4645,7 +4692,7 @@ func TestMapSubscribe_ServerTagsFilter_DeltaNotNegotiated(t *testing.T) {
 	transport.setProtocolVersion(ProtocolVersion2)
 	transport.setProtocolType(ProtocolTypeJSON)
 	newCtx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 
 	result := subscribeMapClient(t, client, &protocol.SubscribeRequest{
@@ -4760,7 +4807,7 @@ func TestMapSubscribe_ServerTagsFilter_RemovalFiltering(t *testing.T) {
 	transport.sink = make(chan []byte, 100)
 	transport.setProtocolVersion(ProtocolVersion2)
 	newCtx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 
 	result := subscribeMapClient(t, client, &protocol.SubscribeRequest{
@@ -5265,10 +5312,10 @@ func TestMapUserPresence_AnonymousSkipped(t *testing.T) {
 	node, _ := newTestNodeWithMapBroker(t)
 	// Anonymous client (no user ID).
 	ctx, cancelFn := context.WithCancel(context.Background())
-	t.Cleanup(cancelFn)
+	addCleanup(t, cancelFn)
 	transport := newTestTransport(cancelFn)
 	transport.setProtocolVersion(ProtocolVersion2)
-	client, err := newClient(SetCredentials(ctx, &Credentials{UserID: ""}), node, transport)
+	client, err := newClient(t, SetCredentials(ctx, &Credentials{UserID: ""}), node, transport)
 	require.NoError(t, err)
 	require.Equal(t, "", client.user, "test setup expects empty user")
 
@@ -5780,7 +5827,7 @@ func TestMapSubscribe_Recovery_FossilDelta(t *testing.T) {
 	transport.setProtocolVersion(ProtocolVersion2)
 	transport.setProtocolType(ProtocolTypeProtobuf)
 	newCtx := SetCredentials(context.Background(), &Credentials{UserID: "user1"})
-	client, _ := newClient(newCtx, node, transport)
+	client, _ := newClient(t, newCtx, node, transport)
 	connectClientV2(t, client)
 
 	rwWrapper := testReplyWriterWrapper()

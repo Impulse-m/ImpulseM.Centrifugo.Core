@@ -227,12 +227,29 @@ type MapRemoveOptions struct {
 	// Tags to include in the removal publication. When not set, tags are automatically
 	// read from the existing state entry (if available).
 	Tags map[string]string
+
+	// Version makes the removal a part of the per-key order of
+	// MapPublishOptions.Version: it is suppressed when the key has a higher
+	// version, and later publications which don't have a higher version than the
+	// removal are suppressed, so a late one doesn't bring the key back. The version
+	// is kept for an hour after the removal, also when the key didn't exist, or
+	// until the channel gets a new epoch.
+	// Without Version the removal forgets the version of the key. Requires
+	// a mode with a stream.
+	Version uint64
+	// VersionEpoch scopes Version, as MapPublishOptions.VersionEpoch.
+	VersionEpoch string
 }
+
+// removedVersionTTL is how long the version of a removed key is kept, see
+// MapRemoveOptions.Version. It bounds how late a publication may come.
+const removedVersionTTL = time.Hour
 
 // StreamFilter controls which publications are returned from ReadStream.
 type StreamFilter struct {
-	// Since filters to publications after this position. Only publications
-	// with Offset > Since.Offset are returned. The epoch must match.
+	// Since filters to publications after this position: only publications
+	// with Offset > Since.Offset are returned. With Reverse these are the
+	// publications before it, with Offset < Since.Offset. The epoch must match.
 	Since *StreamPosition
 
 	// Limit controls maximum publications returned:
@@ -433,6 +450,9 @@ func ResolveAndValidateMapChannelOptions(resolver func(channel string) MapChanne
 		if opts.MetaTTL > 0 {
 			return MapChannelOptions{}, errors.New("MetaTTL requires recoverable or persistent mode")
 		}
+		if opts.MetaTTLInitial > 0 {
+			return MapChannelOptions{}, errors.New("MetaTTLInitial requires recoverable or persistent mode")
+		}
 	}
 	if opts.Mode.HasStream() {
 		if opts.StreamSize < 0 {
@@ -454,11 +474,9 @@ func ResolveAndValidateMapChannelOptions(resolver func(channel string) MapChanne
 		// Auto-derive MetaTTL.
 		if opts.MetaTTL == 0 {
 			if opts.Mode.HasExpiry() {
-				opts.MetaTTL = opts.StreamTTL * 10
-				// Ensure auto-derived MetaTTL is at least KeyTTL.
-				if opts.KeyTTL > 0 && opts.MetaTTL < opts.KeyTTL {
-					opts.MetaTTL = opts.KeyTTL
-				}
+				// At least KeyTTL, and the time versions of removed keys are kept:
+				// they are valid within the epoch only.
+				opts.MetaTTL = max(opts.StreamTTL*10, opts.KeyTTL, removedVersionTTL)
 			}
 			// For Persistent, MetaTTL stays 0 (permanent).
 		}

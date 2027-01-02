@@ -8,13 +8,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/centrifugal/centrifuge/internal/convert"
 	"github.com/redis/rueidis"
 )
 
 const (
-	pubSubProcessorBufferSize = 4096
-
 	// defaultPubSubProbeInterval is the default idle interval after which a
 	// PUB/SUB connection gets a liveness probe.
 	defaultPubSubProbeInterval = 30 * time.Second
@@ -161,10 +158,11 @@ func publishResubscribed(
 }
 
 // pubSubCallbacks carries the type-varying behavior as function pointers.
-// Both RedisBroker and RedisMapBroker provide their own callbacks.
+// RedisBroker, RedisMapBroker and RedisPresenceManager provide their own callbacks.
 type pubSubCallbacks struct {
-	// handleMessage processes a message received from PUB/SUB.
-	handleMessage func(isCluster bool, handler BrokerEventHandler, ch string, data []byte) error
+	// handleMessage processes a message received from PUB/SUB. It carries
+	// the owner's event handler.
+	handleMessage func(isCluster bool, ch string, data []byte) error
 	// shardChannelID returns the shard channel ID for a given cluster shard index and pub/sub shard index.
 	shardChannelID func(clusterIdx, psIdx int, useShardedPubSub bool) string
 	// messageChannelID returns the pub/sub channel name for a given user channel.
@@ -194,7 +192,8 @@ func logResubscribed(node *Node, numChannels int, elapsed time.Duration, logFiel
 	node.logger.log(newLogEntry(LogLevelDebug, "resubscribed to channels", combinedLogFields))
 }
 
-// runPubSubLoop is the unified PUB/SUB loop used by both RedisBroker and RedisMapBroker.
+// runPubSubLoop is the unified PUB/SUB loop used by RedisBroker, RedisMapBroker
+// and RedisPresenceManager.
 // It handles connection setup, message processing, resubscription, and error handling.
 func runPubSubLoop(
 	shard *RedisShard,
@@ -205,12 +204,12 @@ func runPubSubLoop(
 	node *Node,
 	name string,
 	psm redisPubSubMetrics,
+	budget *pubSubBudget,
 	subscribeOnReplica bool,
 	probeInterval time.Duration,
 	probeState *pubSubProbeState,
 	numProcessors, numResubscribeShards, numSubscribeShards, numPartitions int,
 	logFields map[string]any,
-	eventHandler BrokerEventHandler,
 	clusterShardIndex, psShardIndex int,
 	useShardedPubSub bool,
 	startOnce func(error),
@@ -248,26 +247,22 @@ func runPubSubLoop(
 	defer closeDoneOnce()
 
 	// Run PUB/SUB message processors to spread received message processing work over worker goroutines.
-	processors := make(map[int]chan rueidis.PubSubMessage)
-	for i := 0; i < numProcessors; i++ {
-		processingCh := make(chan rueidis.PubSubMessage, pubSubProcessorBufferSize)
-		processors[i] = processingCh
-		go func(ch chan rueidis.PubSubMessage) {
-			for {
-				select {
-				case <-done:
-					return
-				case msg := <-ch:
-					err := cb.handleMessage(shard.isCluster, eventHandler, msg.Channel, convert.StringToBytes(msg.Message))
-					if err != nil {
-						psm.incErrors(name, "handle_client_message")
-						node.logger.log(newErrorLogEntry(err, "error handling client message", logFields))
-						continue
-					}
-				}
+	processors := make([]*pubSubQueue, numProcessors)
+	for i := range processors {
+		processors[i] = newPubSubQueue(budget)
+		go processors[i].run(func(channel string, data []byte) {
+			err := cb.handleMessage(shard.isCluster, channel, data)
+			if err != nil {
+				psm.incErrors(name, "handle_client_message")
+				node.logger.log(newErrorLogEntry(err, "error handling client message", logFields))
 			}
-		}(processingCh)
+		})
 	}
+	defer func() {
+		for _, p := range processors {
+			p.close()
+		}
+	}()
 
 	// Buffer monitoring goroutine.
 	go func() {
@@ -279,7 +274,7 @@ func runPubSubLoop(
 				return
 			case <-ticker.C:
 				for i := 0; i < numProcessors; i++ {
-					psm.buffered.WithLabelValues(name, "client", strconv.Itoa(i)).Set(float64(len(processors[i])))
+					psm.buffered.WithLabelValues(name, "client", strconv.Itoa(i)).Set(float64(processors[i].len()))
 				}
 			}
 		}
@@ -311,14 +306,13 @@ func runPubSubLoop(
 				return
 			}
 			select {
-			case processors[index(msg.Channel, numProcessors)] <- msg:
 			case <-done:
+				return
 			default:
-				// Buffer is full, drop the message. It's expected that PUB/SUB layer
-				// only provides at most once delivery guarantee.
-				// Blocking here will block Redis connection read loop which is not a
-				// good thing and can lead to slower command processing and potentially
-				// to deadlocks (see https://github.com/redis/rueidis/issues/596).
+			}
+			if !processors[index(msg.Channel, numProcessors)].add(msg) {
+				// PubSubQueueMaxSize reached, drop the message. It's expected that
+				// PUB/SUB layer only provides at most once delivery guarantee.
 				psm.dropped.WithLabelValues(name, "client").Inc()
 			}
 		},
@@ -335,6 +329,28 @@ func runPubSubLoop(
 	})
 
 	var err error
+	if useShardedPubSub && shard.isCluster && !subscribeOnReplica {
+		// Make sure the connection is to the primary serving the partition's
+		// slot before subscribing. After a failover the client's slot map may
+		// still point at the demoted primary: a replica accepts SSUBSCRIBE
+		// without MOVED, so the subscription would succeed on a node that is
+		// about to leave (a managed service replacing nodes in maintenance)
+		// and receive nothing until the liveness probe gives up. A keyed
+		// command in the slot answers MOVED there instead, which refreshes
+		// the slot map, and the loop retries on the primary. The key is the
+		// shard channel's name: same slot, under the prefix, never set. Other
+		// errors are left to SSUBSCRIBE, which may still work: while the slot
+		// migrates its owner answers ASK to the command, but accepts SSUBSCRIBE.
+		err = conn.Do(context.Background(), conn.B().Exists().Key(shardChannel).Build()).Error()
+		if redisErr, ok := rueidis.IsRedisErr(err); ok {
+			if _, moved := redisErr.IsMoved(); moved {
+				startOnce(err)
+				psm.incErrors(name, "subscribe_shard_channel")
+				node.logger.log(newErrorLogEntry(err, "pub/sub subscribe error", logFields))
+				return
+			}
+		}
+	}
 	if useShardedPubSub {
 		err = conn.Do(context.Background(), conn.B().Ssubscribe().Channel(shardChannel).Build()).Error()
 	} else {

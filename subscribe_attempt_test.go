@@ -779,7 +779,7 @@ func newStalledHistoryClient(t *testing.T) (client *Client, rec *unsubscribeReco
 	historyStarted, releaseHistory = make(chan struct{}), make(chan struct{})
 	node.SetBroker(&slowHistoryBroker{startPublishingCh: historyStarted, stopPublishingCh: releaseHistory, MemoryBroker: memBroker})
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 	client, rec = newAttemptTestClient(t, node, allowSubscribe(SubscribeReply{
 		Options: SubscribeOptions{EnableRecovery: true},
 	}))
@@ -1786,9 +1786,9 @@ type jitterHistoryBroker struct {
 	*MemoryBroker
 }
 
-func (b *jitterHistoryBroker) History(ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
+func (b *jitterHistoryBroker) History(ctx context.Context, ch string, opts HistoryOptions) ([]*Publication, StreamPosition, error) {
 	time.Sleep(time.Duration(rand.IntN(1000)) * time.Microsecond)
-	return b.MemoryBroker.History(ch, opts)
+	return b.MemoryBroker.History(ctx, ch, opts)
 }
 
 func newStressNode(t *testing.T) (*Node, *MemoryMapBroker) {
@@ -1822,7 +1822,7 @@ func newStressNode(t *testing.T) (*Node, *MemoryMapBroker) {
 		return SharedPollResult{}, nil
 	})
 	require.NoError(t, node.Run())
-	t.Cleanup(func() { _ = node.Shutdown(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
 	return node, mapBroker
 }
 
@@ -2095,7 +2095,7 @@ func TestSubscribeAttempt_MapClientUnsubscribeAfterServerUnsubscribeWaitsForPush
 	client.addPendingLeaveLocked(ch)
 	client.mu.Unlock()
 	var finishLeave sync.Once
-	t.Cleanup(func() { finishLeave.Do(func() { client.finishPendingLeave(ch) }) })
+	addCleanup(t, func() { finishLeave.Do(func() { client.finishPendingLeave(ch) }) })
 	client.releaseMapPaginationLock(ch)
 
 	select {

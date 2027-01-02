@@ -191,20 +191,28 @@ const (
 	// tags filter. Such a subscriber is refused history: history is not filtered,
 	// so it would hand out the publications the filter withholds (see handleHistory).
 	flagServerTagsFilter
+	// flagInsufficientState marks a subscription which lost publications and
+	// waits to be ended, see insufficient_state_spread.go. It gets no
+	// publications.
+	flagInsufficientState
 )
 
 // ChannelContext contains extra context for channel connection subscribed to.
 // Note: this struct is aligned to consume less memory.
 type ChannelContext struct {
-	subscribingCh            chan struct{}
-	joinGate                 *joinGate
-	info                     []byte
-	streamPosition           StreamPosition
-	expireAt                 int64
-	positionCheckTime        int64
-	metaTTLSeconds           int64
-	flags                    uint16
-	subscribeAllowed         bool // Reservation of an attempt SubscribeHandler allowed, see answerSubscribeCallback.
+	subscribingCh     chan struct{}
+	joinGate          *joinGate
+	info              []byte
+	streamPosition    StreamPosition
+	expireAt          int64
+	positionCheckTime int64
+	metaTTLSeconds    int64
+	flags             uint16
+	subscribeAllowed  bool // Reservation of an attempt SubscribeHandler allowed, see answerSubscribeCallback.
+	// metaTTLInitialSeconds is SubscribeOptions.HistoryMetaTTLInitial rounded up
+	// (not to 0), -1 when it is negative (off), in the padding after flags and
+	// subscribeAllowed.
+	metaTTLInitialSeconds    int32
 	mapClientPresenceChannel string
 	mapUserPresenceChannel   string
 	// subGen identifies this subscription generation; it matches the subGen the
@@ -342,12 +350,16 @@ type Client struct {
 	eventHub               *clientEventHub
 	timer                  *time.Timer
 	timerCanceler          TimerCanceler // TimerCanceler if TimerScheduler is used.
+	insufficientStateAt    time.Time     // When disconnectInsufficientState runs, zero: not planned.
 	startWriterOnce        sync.Once
 	pingPongLatency        atomic.Int64
 	connectedAtMS          int64
 	replyWithoutQueue      bool
 	unusable               bool
 	pendingUnsubscribes    int32 // See addPendingUnsubscribeLocked. Guarded by c.mu.
+	// presenceTickAdding is set while the presence tick's presence adds are in
+	// flight, see handOverLeaveToTickLocked. Guarded by c.mu.
+	presenceTickAdding bool
 	// closeDisconnect is the Disconnect the client was closed with, set together
 	// with statusClosed.
 	closeDisconnect *Disconnect
@@ -594,6 +606,10 @@ func (c *Client) onTimerOp() {
 			c.closeStale()
 		}
 	case timerOpPresence:
+		if c.presenceTickIdle() {
+			// Nothing to do on this tick: re-armed inline, no goroutine.
+			return
+		}
 		// presenceInFlight is only a hint here — updatePresence re-checks it with a
 		// CAS. It avoids spawning a goroutine just to discover a tick is already
 		// running, which is the common case when PresenceManager is slow.
@@ -789,11 +805,29 @@ func (c *Client) closeStale() {
 }
 
 func (c *Client) writeEncodedPushData(data []byte, ch string, key string, frameType protocol.FrameType, batchConfig ChannelBatchConfig) error {
-	item := queue.Item{
+	return c.writeQueueItem(queue.Item{
 		Data:      data,
 		Key:       key,
 		FrameType: frameType,
+	}, ch, batchConfig)
+}
+
+// writeEncodedPublicationData writes a live publication push. pubTime is the
+// publication time (Publication.Time), used to observe the publication write lag
+// once the push is written to the transport.
+func (c *Client) writeEncodedPublicationData(data []byte, ch string, key string, pubTime int64, batchConfig ChannelBatchConfig) error {
+	item := queue.Item{
+		Data:      data,
+		Key:       key,
+		FrameType: protocol.FrameTypePushPublication,
 	}
+	if pubTime > 0 && c.node.metrics.publicationWriteLagEnabled() {
+		item.PubTime = uint32(pubTime)
+	}
+	return c.writeQueueItem(item, ch, batchConfig)
+}
+
+func (c *Client) writeQueueItem(item queue.Item, ch string, batchConfig ChannelBatchConfig) error {
 	if c.node.config.Metrics.GetChannelNamespaceLabel != nil {
 		item.Channel = ch
 	}
@@ -841,6 +875,30 @@ type joinGate struct {
 	mu     sync.Mutex
 	joined bool
 	left   bool
+	added  bool
+}
+
+// setAdded notes that the client was added to presence, see presenceAdded.
+func (g *joinGate) setAdded() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.added = true
+}
+
+// presenceAdded reports whether the client was added to presence already. Until
+// then an add of the presence tick is not a refresh (AddPresenceOptions.Refresh):
+// it comes before the add of the subscribe, or that one failed, and must publish
+// the join.
+func (g *joinGate) presenceAdded() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.added
 }
 
 // join is called by the subscribe after its presence add and join (or where it
@@ -871,9 +929,64 @@ func (g *joinGate) leave() bool {
 // finishJoin is called by every subscribe path after the subscription went live
 // and its presence and join were done, see joinGate.
 func (c *Client) finishJoin(channel string, chCtx ChannelContext) {
-	if chCtx.joinGate.join() {
+	if !chCtx.joinGate.join() {
+		return
+	}
+	c.mu.Lock()
+	handedOver := c.handOverLeaveToTickLocked(channel, chCtx)
+	c.mu.Unlock()
+	if !handedOver {
 		c.removePresenceAndLeave(channel, chCtx)
 		c.finishPendingLeave(channel)
+	}
+}
+
+// tickLeave is a presence removal and leave handed over to the presence tick,
+// see handOverLeaveToTickLocked.
+type tickLeave struct {
+	channel string
+	chCtx   ChannelContext
+}
+
+// handOverLeaveToTickLocked hands the presence removal and leave of a removed
+// subscription to the presence tick while the tick's presence adds are in
+// flight, and reports whether it did.
+//
+// The tick checks that a channel is subscribed before its add, which is a
+// network call: an add of a subscription removed meanwhile can land after the
+// removal, put the entry back and, with join/leave, publish a join for a
+// subscription which ended. Done by the tick after its adds returned, the
+// removal comes after them: the add only touches the entry, the removal
+// publishes the leave. The caller registered the pending leave
+// (addPendingLeaveLocked), so a resubscribe to the channel waits for it and its
+// join comes after the leave.
+//
+// A subscription subscribed after the tick's snapshot has no add in flight and
+// is handed over too: its removal only waits for the tick's adds then.
+func (c *Client) handOverLeaveToTickLocked(channel string, chCtx ChannelContext) bool {
+	if !c.presenceTickAdding || !hasTickPresence(chCtx.flags) {
+		return false
+	}
+	t := c.trackingLocked()
+	t.tickLeaves = append(t.tickLeaves, tickLeave{channel: channel, chCtx: chCtx})
+	return true
+}
+
+// finishTickPresenceAdds is called by the presence tick once all its presence
+// adds returned: it does the presence removals and leaves handed over meanwhile,
+// see handOverLeaveToTickLocked.
+func (c *Client) finishTickPresenceAdds() {
+	c.mu.Lock()
+	c.presenceTickAdding = false
+	var leaves []tickLeave
+	if c.tracking != nil {
+		leaves = c.tracking.tickLeaves
+		c.tracking.tickLeaves = nil
+	}
+	c.mu.Unlock()
+	for _, l := range leaves {
+		c.removePresenceAndLeave(l.channel, l.chCtx)
+		c.finishPendingLeave(l.channel)
 	}
 }
 
@@ -918,6 +1031,13 @@ func hasPresenceOrLeave(flags uint16) bool {
 // removePresenceAndLeave removes the presence of a subscription which ended and
 // publishes its leave.
 func (c *Client) removePresenceAndLeave(channel string, chCtx ChannelContext) {
+	c.removeChannelMapPresence(channel, chCtx)
+	c.removeNodePresence(channel, chCtx.flags, chCtx.info, channelHasFlag(chCtx.flags, flagEmitJoinLeave))
+}
+
+// removeChannelMapPresence removes the map presence of a subscription which
+// ended and runs its cleanup on unsubscribe.
+func (c *Client) removeChannelMapPresence(channel string, chCtx ChannelContext) {
 	hasMapPresenceOrCleanup := channelHasFlag(chCtx.flags, flagMapClientPresence) ||
 		channelHasFlag(chCtx.flags, flagMapUserPresence) ||
 		channelHasFlag(chCtx.flags, flagCleanupOnUnsubscribe)
@@ -926,30 +1046,38 @@ func (c *Client) removePresenceAndLeave(channel string, chCtx ChannelContext) {
 		if err != nil {
 			c.node.logger.log(newErrorLogEntry(err, "error removing channel presence", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 		}
-	} else if channelHasFlag(chCtx.flags, flagEmitPresence) {
-		err := c.node.removePresence(channel, c.uid, c.UserID())
-		if err != nil {
-			c.node.logger.log(newErrorLogEntry(err, "error removing channel presence", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
-		}
 	}
-	if channelHasFlag(chCtx.flags, flagEmitJoinLeave) {
-		c.mu.RLock()
-		connInfo := c.info
-		c.mu.RUnlock()
-		_ = c.node.publishLeave(channel, &ClientInfo{
-			ClientID: c.uid,
-			UserID:   c.UserID(),
-			ConnInfo: connInfo,
-			ChanInfo: chCtx.info,
-		})
+}
+
+// removeNodePresence removes the node presence of a subscription with these
+// flags and, with emitLeave, publishes its leave: decided by the
+// PresenceManager together with the removal (only if the client was present),
+// or unconditionally for join/leave without presence.
+func (c *Client) removeNodePresence(channel string, flags uint16, chanInfo []byte, emitLeave bool) {
+	hasPresence := channelHasFlag(flags, flagEmitPresence)
+	emitLeave = emitLeave && channelHasFlag(flags, flagEmitJoinLeave)
+	if !hasPresence && !emitLeave {
+		return
+	}
+	err := c.node.removePresence(channel, &ClientInfo{
+		ClientID: c.uid,
+		UserID:   c.UserID(),
+		ConnInfo: c.connInfo(),
+		ChanInfo: chanInfo,
+	}, RemovePresenceOptions{EmitLeave: emitLeave, SkipStore: !hasPresence})
+	if err != nil {
+		c.node.logger.log(newErrorLogEntry(err, "error removing channel presence", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 	}
 }
 
 // publishJoinAndPresence publishes join notification and sets up map presence
 // for a channel after subscribe. Must be called with non-nil clientInfo.
+//
+// With presence, the join was published by the presence add before the
+// commit (subscribeCmd): only a join without presence is published here.
 func (c *Client) publishJoinAndPresence(channel string, chCtx ChannelContext, clientInfo *ClientInfo) {
-	if channelHasFlag(chCtx.flags, flagEmitJoinLeave) {
-		_ = c.node.publishJoin(channel, clientInfo)
+	if channelHasFlag(chCtx.flags, flagEmitJoinLeave) && !channelHasFlag(chCtx.flags, flagEmitPresence) {
+		_ = c.node.addPresence(channel, clientInfo, AddPresenceOptions{EmitJoin: true, SkipStore: true})
 	}
 	if chCtx.mapClientPresenceChannel != "" {
 		if err := c.addMapClientPresence(chCtx.mapClientPresenceChannel, clientInfo); err != nil {
@@ -970,23 +1098,18 @@ func (c *Client) publishJoinAndPresence(channel string, chCtx ChannelContext, cl
 // updateChannelPresence updates client presence info for channel so it
 // won't expire until client disconnect.
 //
-// attempted reports whether any presence add was issued: once true, an entry
-// may exist even when err is non-nil (the node-level add can succeed before the
-// map presence update fails, and a failed call may still have landed
-// server-side), so the caller must treat the channel as compensation-eligible.
-func (c *Client) updateChannelPresence(ch string, chCtx ChannelContext) (attempted bool, err error) {
-	// Check if any presence is enabled for this channel.
-	hasAnyPresence := channelHasFlag(chCtx.flags, flagEmitPresence) ||
-		channelHasFlag(chCtx.flags, flagMapClientPresence) ||
-		channelHasFlag(chCtx.flags, flagMapUserPresence)
-	if !hasAnyPresence {
-		return false, nil
+// An unsubscribe of the channel while the add is in flight hands its presence
+// removal to the tick, so the removal comes after the add, see
+// handOverLeaveToTickLocked.
+func (c *Client) updateChannelPresence(ch string, chCtx ChannelContext) error {
+	if !hasTickPresence(chCtx.flags) {
+		return nil
 	}
 
 	c.mu.RLock()
 	if _, ok := c.channels[ch]; !ok {
 		c.mu.RUnlock()
-		return false, nil
+		return nil
 	}
 	connInfo := c.info
 	c.mu.RUnlock()
@@ -999,20 +1122,24 @@ func (c *Client) updateChannelPresence(ch string, chCtx ChannelContext) (attempt
 	}
 
 	if channelHasFlag(chCtx.flags, flagEmitPresence) {
-		err := c.node.addPresence(ch, c.uid, info)
+		// A present client is touched silently. One whose entry vanished is
+		// added back, with a join if a leave may have been published for it
+		// (see AddPresenceOptions.Refresh).
+		err := c.node.addPresence(ch, info, AddPresenceOptions{EmitJoin: channelHasFlag(chCtx.flags, flagEmitJoinLeave), Refresh: chCtx.joinGate.presenceAdded()})
 		if err != nil {
-			return true, err
+			return err
 		}
+		chCtx.joinGate.setAdded()
 	}
 
 	if channelHasFlag(chCtx.flags, flagMapClientPresence) || channelHasFlag(chCtx.flags, flagMapUserPresence) {
 		err := c.updateMapPresence(info, chCtx)
 		if err != nil {
-			return true, err
+			return err
 		}
 	}
 
-	return true, nil
+	return nil
 }
 
 // tickDutyParams carries the values a duty needs from Config. It exists so the
@@ -1101,139 +1228,10 @@ func (c *Client) runTickDutySequential(snapshot []channelTickItem, duty tickDuty
 }
 
 func (c *Client) updateChannelPresenceItem(item *channelTickItem) {
-	attempted, err := c.updateChannelPresence(item.channel, item.ctx)
-	if err != nil {
+	if err := c.updateChannelPresence(item.channel, item.ctx); err != nil {
 		c.node.logger.log(newErrorLogEntry(err, "error updating presence for channel", map[string]any{
 			"channel": item.channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 	}
-	// Marked even on error: a partial success (node-level add landed, map
-	// presence update failed) must still be compensated if the channel was
-	// concurrently unsubscribed — removal is idempotent, so over-marking is safe.
-	item.presenceAdded = attempted
-}
-
-// compensateRacedPresence undoes presence entries this tick added for channels
-// that were concurrently unsubscribed.
-//
-// unsubscribe() deletes from c.channels first and removes presence only after
-// that, and — unlike close() — it does not take presenceMu. So an add issued by
-// the tick can land after that removal and leave an entry behind until
-// PresenceTTL (60s by default). The existence check updateChannelPresence makes
-// before adding is not enough: it happens before a network call.
-//
-// The membership re-check is done once for the whole snapshot rather than per
-// channel, so a tick pays a single RLock instead of one per channel for a race
-// that almost never fires.
-func (c *Client) compensateRacedPresence(snapshot []channelTickItem) {
-	var raced bool
-	c.mu.Lock()
-	for i := range snapshot {
-		if !snapshot[i].presenceAdded {
-			continue
-		}
-		current, ok := c.channels[snapshot[i].channel]
-		switch {
-		case ok && current.subGen != snapshot[i].ctx.subGen && !channelHasFlag(current.flags, flagSubscribed) && current.subscribingCh != nil:
-			// A resubscribe in progress, which may have added the same presence
-			// already: decide once it is committed or rolled back.
-			go c.compensateRacedPresenceAfterSubscribe(snapshot[i].channel, snapshot[i].ctx, current.subscribingCh)
-		default:
-			node, mapClient := tickPresenceToRemove(current, ok, snapshot[i].ctx)
-			if node || mapClient {
-				snapshot[i].raced = true
-				snapshot[i].racedNode, snapshot[i].racedMap = node, mapClient
-				raced = true
-				// A subscribe to the channel waits for the removal.
-				c.addPendingLeaveLocked(snapshot[i].channel)
-			}
-		}
-	}
-	c.mu.Unlock()
-	if !raced {
-		return
-	}
-	for i := range snapshot {
-		if snapshot[i].raced {
-			c.removeRacedPresence(snapshot[i].channel, snapshot[i].ctx, snapshot[i].racedNode, snapshot[i].racedMap)
-			c.finishPendingLeave(snapshot[i].channel)
-		}
-	}
-}
-
-// tickPresenceToRemove reports which presence a tick added for item nothing
-// would remove: none for the subscription it was added for, otherwise each kind
-// the current live subscription (if any) does not have itself. A live
-// resubscribe with the same kind of presence owns that entry now (same key).
-func tickPresenceToRemove(current ChannelContext, ok bool, item ChannelContext) (node, mapClient bool) {
-	if ok && current.subGen == item.subGen {
-		return false, false
-	}
-	live := ok && channelHasFlag(current.flags, flagSubscribed)
-	node = channelHasFlag(item.flags, flagEmitPresence) && (!live || !channelHasFlag(current.flags, flagEmitPresence))
-	mapClient = item.mapClientPresenceChannel != "" && (!live || current.mapClientPresenceChannel != item.mapClientPresenceChannel)
-	return node, mapClient
-}
-
-// compensateRacedPresenceAfterSubscribe is compensateRacedPresence for a channel
-// with a subscribe in progress: it waits (bounded) until the subscribe is
-// committed or rolled back.
-func (c *Client) compensateRacedPresenceAfterSubscribe(ch string, item ChannelContext, subscribingCh chan struct{}) {
-	tm := timers.AcquireTimer(subscribeInProgressTimeout.get())
-	defer timers.ReleaseTimer(tm)
-	var current ChannelContext
-	var ok bool
-	for {
-		timedOut := false
-		select {
-		case <-subscribingCh:
-		case <-tm.C:
-			timedOut = true
-		}
-		c.mu.Lock()
-		current, ok = c.channels[ch]
-		if timedOut || !ok || current.subscribingCh == nil || current.subscribingCh == subscribingCh {
-			break
-		}
-		// The subscribe failed and another one is in progress: it may already
-		// have added presence, under the same key. Decide once it is done.
-		subscribingCh = current.subscribingCh
-		c.mu.Unlock()
-	}
-	node, mapClient := tickPresenceToRemove(current, ok, item)
-	if node || mapClient {
-		// A subscribe to the channel waits for the removal.
-		c.addPendingLeaveLocked(ch)
-	}
-	c.mu.Unlock()
-	if node || mapClient {
-		c.removeRacedPresence(ch, item, node, mapClient)
-		c.finishPendingLeave(ch)
-	}
-}
-
-// removeRacedPresence undoes presence entries added by a presence tick for a
-// channel that was concurrently unsubscribed. It mirrors exactly what
-// updateChannelPresence adds — no more — so it stays symmetric with
-// removeMapPresence.
-//
-// Removing twice (here and in unsubscribe) is harmless: removal is idempotent.
-// Callers register the removal with addPendingLeaveLocked, so a resubscribe to
-// the channel can't add presence before it.
-func (c *Client) removeRacedPresence(ch string, chCtx ChannelContext, node, mapClient bool) {
-	if node {
-		if err := c.node.removePresence(ch, c.uid, c.UserID()); err != nil {
-			c.node.logger.log(newErrorLogEntry(err, "error removing raced channel presence", map[string]any{
-				"channel": ch, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
-		}
-	}
-	if mapClient {
-		if _, err := c.node.MapRemove(context.Background(), chCtx.mapClientPresenceChannel, c.uid, MapRemoveOptions{}); err != nil {
-			c.node.logger.log(newErrorLogEntry(err, "error removing raced map client presence", map[string]any{
-				"channel": ch, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
-		}
-	}
-	// User presence is intentionally not removed: unsubscribe does not remove it
-	// either — it expires via TTL as a debounce for quick reconnects.
 }
 
 // Context returns client Context. This context will be canceled
@@ -1328,12 +1326,6 @@ type channelTickItem struct {
 	channel string
 	ctx     ChannelContext
 	duties  tickDuty
-	// presenceAdded records that this tick issued a presence add for the channel,
-	// so a racing unsubscribe can be compensated for. See compensateRacedPresence.
-	presenceAdded bool
-	raced         bool
-	racedNode     bool // Raced: remove the channel presence.
-	racedMap      bool // Raced: remove the map client presence.
 	// positionInvalid records the outcome of the stream position check. The check
 	// itself may run concurrently; acting on the result (unsubscribe or
 	// disconnect) is left to the sequential pass.
@@ -1345,6 +1337,12 @@ var presenceSnapshotPool = sync.Pool{
 		s := make([]channelTickItem, 0, 16)
 		return &s
 	},
+}
+
+// hasTickPresence reports whether the presence tick updates presence of a
+// subscription with these flags.
+func hasTickPresence(flags uint16) bool {
+	return channelHasFlag(flags, flagEmitPresence|flagMapClientPresence|flagMapUserPresence)
 }
 
 // channelTickDuties is the single source of truth for what the periodic tick
@@ -1359,7 +1357,7 @@ var presenceSnapshotPool = sync.Pool{
 // channel.
 func channelTickDuties(chCtx ChannelContext, positionCheckEnabled, sharedPollEnabled bool) tickDuty {
 	var duties tickDuty
-	if channelHasFlag(chCtx.flags, flagEmitPresence|flagMapClientPresence|flagMapUserPresence) {
+	if hasTickPresence(chCtx.flags) {
 		duties |= dutyPresence
 	}
 	if chCtx.expireAt > 0 {
@@ -1368,10 +1366,40 @@ func channelTickDuties(chCtx ChannelContext, positionCheckEnabled, sharedPollEna
 	if channelHasFlag(chCtx.flags, flagKeyed) && sharedPollEnabled {
 		duties |= dutyTrackExpire
 	}
-	if channelHasFlag(chCtx.flags, flagPositioning) && positionCheckEnabled {
+	if channelHasFlag(chCtx.flags, flagPositioning) && positionCheckEnabled && !channelHasFlag(chCtx.flags, flagInsufficientState) {
 		duties |= dutyPosition
 	}
 	return duties
+}
+
+// presenceTickIdle re-arms the presence tick of a client for which the tick
+// has nothing to do - no subscribed channel with periodic work, no alive
+// handler, not unusable - and reports whether it did. Such a client (a pool of
+// mostly idle connections without presence) would otherwise get a goroutine per
+// tick to find that out.
+func (c *Client) presenceTickIdle() bool {
+	if c.eventHub.aliveHandler != nil {
+		return false
+	}
+	config := c.node.config
+	positionCheckEnabled := config.ClientChannelPositionCheckDelay > 0
+	sharedPollEnabled := config.SharedPoll.GetSharedPollChannelOptions != nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.status == statusClosed {
+		return true
+	}
+	if c.unusable {
+		return false
+	}
+	for _, channelContext := range c.channels {
+		if channelHasFlag(channelContext.flags, flagSubscribed) &&
+			channelTickDuties(channelContext, positionCheckEnabled, sharedPollEnabled) != 0 {
+			return false
+		}
+	}
+	c.addPresenceUpdate(false, true)
+	return true
 }
 
 // updatePresence used for various periodic actions we need to do with client connections.
@@ -1416,6 +1444,7 @@ func (c *Client) updatePresence() {
 	sharedPollEnabled := config.SharedPoll.GetSharedPollChannelOptions != nil
 	snapshotPtr := presenceSnapshotPool.Get().(*[]channelTickItem)
 	snapshot := (*snapshotPtr)[:0]
+	addsPresence := false
 	for channel, channelContext := range c.channels {
 		if !channelHasFlag(channelContext.flags, flagSubscribed) {
 			continue
@@ -1424,8 +1453,15 @@ func (c *Client) updatePresence() {
 		if duties == 0 {
 			continue
 		}
+		addsPresence = addsPresence || duties&dutyPresence != 0
 		snapshot = append(snapshot, channelTickItem{channel: channel, ctx: channelContext, duties: duties})
 	}
+	// From the snapshot until finishTickPresenceAdds, an unsubscribe of a
+	// channel with presence hands its removal to the tick, see
+	// handOverLeaveToTickLocked. Set in the snapshot's critical section: a
+	// subscription removed before it is not in the snapshot.
+	addsPresence = addsPresence && !unusable
+	c.presenceTickAdding = addsPresence
 	c.mu.Unlock()
 	defer func() {
 		// Clear before pooling so the retained backing array does not keep
@@ -1434,18 +1470,10 @@ func (c *Client) updatePresence() {
 		*snapshotPtr = snapshot[:0]
 		presenceSnapshotPool.Put(snapshotPtr)
 	}()
-	// Runs even when the loop below bails early (client closing), otherwise a
-	// presence entry resurrected by a racing unsubscribe would survive: close()
-	// only removes presence for channels still in c.channels.
-	defer c.compensateRacedPresence(snapshot)
 
 	if unusable {
 		go c.closeStale()
 		return
-	}
-
-	if c.eventHub.aliveHandler != nil {
-		c.eventHub.aliveHandler()
 	}
 
 	// Presence updates and stream position checks are independent per channel and
@@ -1457,6 +1485,17 @@ func (c *Client) updatePresence() {
 	// application callbacks.
 	dutyParams := tickDutyParams{positionCheckDelay: config.ClientChannelPositionCheckDelay}
 	c.runTickDuty(snapshot, dutyPresence, config.clientPresenceUpdateConcurrency, dutyParams)
+	if addsPresence {
+		// Also when the duty bailed early (client closing): close() only removes
+		// presence of channels still in c.channels.
+		c.finishTickPresenceAdds()
+	}
+	// Called after the presence adds: an unsubscribe in AliveHandler is not
+	// handed over to this goroutine, so a subscribe to the channel after it in
+	// AliveHandler does not wait for this goroutine either.
+	if c.eventHub.aliveHandler != nil {
+		c.eventHub.aliveHandler()
+	}
 	c.runTickDuty(snapshot, dutyPosition, config.clientPositionCheckConcurrency, dutyParams)
 
 	for i := range snapshot {
@@ -1508,6 +1547,9 @@ func (c *Client) updatePresence() {
 	}
 }
 
+// checkPosition returns false if the caller must end the subscription with
+// insufficient state. A position behind the stream top is compared again after a
+// pause, see position_recheck.go.
 func (c *Client) checkPosition(checkDelay time.Duration, ch string, chCtx ChannelContext) bool {
 	if !channelHasFlag(chCtx.flags, flagPositioning) {
 		return true
@@ -1523,6 +1565,7 @@ func (c *Client) checkPosition(checkDelay time.Duration, ch string, chCtx Channe
 	if chCtx.metaTTLSeconds > 0 {
 		historyMetaTTL = time.Duration(chCtx.metaTTLSeconds) * time.Second
 	}
+	historyMetaTTLInitial := time.Duration(chCtx.metaTTLInitialSeconds) * time.Second
 
 	c.mu.Lock()
 	if c.status == statusClosed {
@@ -1535,13 +1578,18 @@ func (c *Client) checkPosition(checkDelay time.Duration, ch string, chCtx Channe
 		return true
 	}
 	position := chCtx.streamPosition
-	posTime := chCtx.positionCheckTime
 	checkedSubGen := chCtx.subGen
 	c.mu.Unlock()
 
 	isMap := channelHasFlag(chCtx.flags, flagMap)
-	validPosition, err := c.node.checkPosition(ch, position, historyMetaTTL, isMap, posTime)
-	if err != nil {
+	validPosition, err := c.node.checkPosition(ch, position, historyMetaTTL, historyMetaTTLInitial, isMap)
+	wentBack := errors.Is(err, errStreamWentBack)
+	if behind, ok := errors.AsType[errPositionBehind](err); ok {
+		// Not a loss yet: the publications may be on their way.
+		c.startPositionRecheck(ch, checkedSubGen, position, behind.top, nowUnix)
+		return true
+	}
+	if err != nil && !wentBack {
 		// Check later.
 		return true
 	}
@@ -1555,8 +1603,29 @@ func (c *Client) checkPosition(checkDelay time.Duration, ch string, chCtx Channe
 			c.channels[ch] = chContext
 		}
 		c.mu.Unlock()
+		return true
 	}
-	return validPosition
+	c.mu.Lock()
+	chContext, ok := c.channels[ch]
+	ended := !ok || chContext.subGen != checkedSubGen
+	moved := !ended && chContext.streamPosition != position
+	handled := !ended && !moved && !wentBack && c.node.config.GetInsufficientStateMaxDelay != nil
+	if handled {
+		c.insufficientStateLocked(ch, checkedSubGen, channelHasFlag(chContext.flags, flagServerSide))
+	}
+	c.mu.Unlock()
+	if ended {
+		// The subscription ended during the check, the client may have
+		// subscribed again: the result says nothing about it.
+		return true
+	}
+	if moved {
+		// Publications came during the check (new ones, or repaired by the
+		// channel medium): it compared a position the client has left. Check
+		// again later, the position check time is not moved.
+		return true
+	}
+	return handled
 }
 
 // Profile returns the application context this connection belongs to, as
@@ -1591,6 +1660,14 @@ func (c *Client) UserID() string {
 		return *user
 	}
 	return ""
+}
+
+// connInfo returns connection info without a copy, for a ClientInfo: a
+// refresh replaces the slice and never changes its bytes. c.mu must not be held.
+func (c *Client) connInfo() []byte {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.info
 }
 
 // Info returns connection info.
@@ -2722,6 +2799,9 @@ type subscribeTracking struct {
 	// channelLeaves counts per channel the presence removals and leaves of
 	// removed subscriptions still to be done, see addPendingLeaveLocked.
 	channelLeaves channelCounts
+	// tickLeaves holds the presence removals and leaves handed over to the
+	// presence tick, see handOverLeaveToTickLocked. Each is in channelLeaves too.
+	tickLeaves []tickLeave
 	// unsubscribesAfterConnect holds Client.Unsubscribe calls made before
 	// ConnectHandler returned, see Unsubscribe.
 	unsubscribesAfterConnect []pendingUnsubscribe
@@ -3020,7 +3100,7 @@ func (c *Client) answerSubscribeCallback(channel string, subGen uint64, allowed 
 func (c *Client) rollbackConnectServerSideSubs(subCtxMap map[string]subscribeContext, reservedGens map[string]uint64) {
 	for channel, subCtx := range subCtxMap {
 		c.onSubscribeErrorGen(channel, reservedGens[channel])
-		c.removeSubscribePresence(channel, subCtx.channelContext.flags)
+		c.removeSubscribePresence(channel, subCtx.channelContext.flags, subCtx.channelContext.info)
 	}
 }
 
@@ -3587,21 +3667,21 @@ func (c *Client) handlePresence(req *protocol.PresenceRequest, cmd *protocol.Com
 			return
 		}
 
-		var presence map[string]*ClientInfo
+		var entries []PresenceItem
 		if reply.Result == nil {
-			result, err := c.node.Presence(event.Channel)
+			result, err := c.node.Presence(event.Channel, PresenceOptions{})
 			if err != nil {
 				c.logWriteInternalErrorFlush(channel, protocol.FrameTypePresence, cmd, err, "error getting presence", started, rw)
 				return
 			}
-			presence = result.Presence
+			entries = result.Items
 		} else {
-			presence = reply.Result.Presence
+			entries = reply.Result.Items
 		}
 
-		protoPresence := make(map[string]*protocol.ClientInfo, len(presence))
-		for k, v := range presence {
-			protoPresence[k] = infoToProto(v)
+		protoPresence := make(map[string]*protocol.ClientInfo, len(entries))
+		for _, e := range entries {
+			protoPresence[e.Info.ClientID] = infoToProto(e.Info)
 		}
 
 		protoReply, err := c.getPresenceCommandReply(&protocol.PresenceResult{
@@ -3740,8 +3820,14 @@ func (c *Client) handleHistory(req *protocol.HistoryRequest, cmd *protocol.Comma
 			if reply.MaxPublicationLimit > 0 {
 				filter.Limit = capHistoryLimit(int(req.Limit), reply.MaxPublicationLimit)
 			}
+			if err := checkMetaTTLInitial("HistoryReply.MetaTTLInitial", reply.MetaTTLInitial, c.node.config); err != nil {
+				c.logWriteInternalErrorFlush(channel, protocol.FrameTypeHistory, cmd, err, "invalid history reply", started, rw)
+				return
+			}
 			result, err := c.node.History(event.Channel,
 				WithHistoryFilter(filter),
+				WithHistoryMetaTTL(reply.MetaTTL),
+				WithHistoryMetaTTLInitial(reply.MetaTTLInitial),
 			)
 			if err != nil {
 				c.logWriteInternalErrorFlush(channel, protocol.FrameTypeHistory, cmd, err, "error getting history", started, rw)
@@ -4413,7 +4499,7 @@ func (c *Client) connectCmd(req *protocol.ConnectRequest, cmd *protocol.Command,
 			continue
 		}
 		if c.pubSubSync.StopBuffering(subCtx.pubSubBuffer, c.writePendingPublication) {
-			go c.handleInsufficientState(channel, true)
+			go c.handleInsufficientState(channel, subCtx.channelContext.subGen, true)
 		}
 	}
 
@@ -4430,7 +4516,7 @@ func (c *Client) connectCmd(req *protocol.ConnectRequest, cmd *protocol.Command,
 	// the reservation.
 	for channel := range lostReservations {
 		_ = c.node.removeSubscription(channel, c, reservedGens[channel])
-		c.removeSubscribePresence(channel, subCtxMap[channel].channelContext.flags)
+		c.removeSubscribePresence(channel, subCtxMap[channel].channelContext.flags, subCtxMap[channel].channelContext.info)
 	}
 
 	if closedDuringConnect {
@@ -4441,7 +4527,7 @@ func (c *Client) connectCmd(req *protocol.ConnectRequest, cmd *protocol.Command,
 		// pre-commit presence entry subscribeCmd added for each channel.
 		for channel, subCtx := range subCtxMap {
 			_ = c.node.removeSubscription(channel, c, reservedGens[channel])
-			c.removeSubscribePresence(channel, subCtx.channelContext.flags)
+			c.removeSubscribePresence(channel, subCtx.channelContext.flags, subCtx.channelContext.info)
 		}
 		return DisconnectConnectionClosed
 	}
@@ -4496,14 +4582,18 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 				c.node.metrics.incTransportMessagesSent(c.transport.Name(), item.FrameType, item.Channel, len(item.Data), c)
 
 				if c.node.clientEvents.transportWriteHandler != nil {
-					pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent(item))
+					pass := c.node.clientEvents.transportWriteHandler(c, transportWriteEventFromItem(item))
 					if !pass {
 						return nil
 					}
 				}
 				writeMu.Lock()
 				defer writeMu.Unlock()
-				if err := c.transport.Write(item.Data); err != nil {
+				err := c.transport.Write(item.Data)
+				if err == nil && item.PubTime != 0 {
+					c.node.metrics.observePublicationWriteLag(c.transport.Name(), item.Channel, item.PubTimeLag(time.Now().UnixMilli()), c)
+				}
+				if err != nil {
 					if c.node.logger.enabled(LogLevelTrace) {
 						c.node.logger.log(newLogEntry(LogLevelTrace, "client write failed", map[string]any{"client": c.uid, "user": c.UserID(), "error": err.Error()}))
 					}
@@ -4534,8 +4624,11 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 
 				for i := 0; i < len(items); i++ {
 					if c.node.clientEvents.transportWriteHandler != nil {
-						pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent(items[i]))
+						pass := c.node.clientEvents.transportWriteHandler(c, transportWriteEventFromItem(items[i]))
 						if !pass {
+							// Not written: keep it out of the publication write lag
+							// observed below. items is the writer's own buffer.
+							items[i].PubTime = 0
 							continue
 						}
 					}
@@ -4585,6 +4678,9 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 					}
 					return err
 				}
+				if c.node.metrics.publicationWriteLagEnabled() {
+					c.observePublicationWriteLag(transportName, items)
+				}
 				return nil
 			},
 		}
@@ -4601,6 +4697,30 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 			c.perChannelWriter = newPerChannelWriter(c.writeQueueItems)
 		}
 	})
+}
+
+// observePublicationWriteLag observes the publication write lag of the live
+// publications in items, written to the transport in one call.
+func (c *Client) observePublicationWriteLag(transportName string, items []queue.Item) {
+	var nowMilli int64
+	for i := range items {
+		if items[i].PubTime == 0 {
+			continue
+		}
+		if nowMilli == 0 {
+			nowMilli = time.Now().UnixMilli()
+		}
+		c.node.metrics.observePublicationWriteLag(transportName, items[i].Channel, items[i].PubTimeLag(nowMilli), c)
+	}
+}
+
+func transportWriteEventFromItem(item queue.Item) TransportWriteEvent {
+	return TransportWriteEvent{
+		Data:      item.Data,
+		Channel:   item.Channel,
+		Key:       item.Key,
+		FrameType: item.FrameType,
+	}
 }
 
 func (c *Client) releaseConnectCommandReply(reply *protocol.Reply) {
@@ -4725,7 +4845,7 @@ func (c *Client) Subscribe(channel string, opts ...SubscribeOption) error {
 	}
 	// Publications which came since the sync point follow the recovered ones.
 	if c.pubSubSync.StopBuffering(subCtx.pubSubBuffer, c.writePendingPublication) {
-		go c.handleInsufficientState(channel, true)
+		go c.handleInsufficientState(channel, subCtx.channelContext.subGen, true)
 	}
 	// Only now release an unsubscribe waiting for this subscribe: its push must
 	// not come before the publications queued since the sync point.
@@ -4968,6 +5088,10 @@ func isStreamRecovered(
 		nextOffset := cmdOffset + 1
 		recovered = historyResult.Publications[0].Offset == nextOffset &&
 			historyResult.Publications[len(historyResult.Publications)-1].Offset == latestOffset
+		// A hole in the history is a lost publication.
+		for i := 1; recovered && i < len(historyResult.Publications); i++ {
+			recovered = historyResult.Publications[i].Offset == nextOffset+uint64(i)
+		}
 	}
 	if !recovered {
 		return nil, false
@@ -5031,20 +5155,19 @@ const (
 )
 
 // removeSubscribePresence undoes the node-level presence entry subscribeCmd
-// added before the commit point (map presence and join are only set up after a
-// successful commit, so they need no rollback there). Without this, a rolled
-// back subscribe leaves a presence entry behind until PresenceTTL: close()
-// cannot remove it because the channel never entered its snapshot — that is
-// exactly why the rollback runs. Removal is idempotent. Must be called without
-// c.mu held (network call).
-func (c *Client) removeSubscribePresence(channel string, flags uint16) {
+// added before the commit point (map presence and a join without presence are
+// only set up after a successful commit, so they need no rollback there).
+// Without this, a rolled back subscribe leaves a presence entry behind until
+// PresenceTTL: close() cannot remove it because the channel never entered its
+// snapshot — that is exactly why the rollback runs. With join/leave the add
+// published a join, so the removal publishes the leave: only if the entry is
+// there, which the presence manager decides. Removal is idempotent. Must be
+// called without c.mu held (network call).
+func (c *Client) removeSubscribePresence(channel string, flags uint16, chanInfo []byte) {
 	if !channelHasFlag(flags, flagEmitPresence) {
 		return
 	}
-	if err := c.node.removePresence(channel, c.uid, c.UserID()); err != nil {
-		c.node.logger.log(newErrorLogEntry(err, "error removing presence on subscribe rollback", map[string]any{
-			"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
-	}
+	c.removeNodePresence(channel, flags, chanInfo, true)
 }
 
 // commitSubscription is the single consistency-critical commit point shared by
@@ -5078,10 +5201,10 @@ func (c *Client) commitSubscription(channel string, ctx ChannelContext, kind res
 	c.mu.Lock()
 	if kind == reservationMap {
 		// A map subscribe can pass its pending leave check in SubscribeHandler
-		// while loading, and a presence removal or key cleanup of an earlier
-		// subscription (see compensateRacedPresence, cleanupMapKeyIfUnsubscribed)
-		// can be decided after that: what it removes the subscription adds again
-		// once live, after the commit. Wait for it here.
+		// while loading, and a key cleanup of an earlier subscription (see
+		// cleanupMapKeyIfUnsubscribed) can be decided after that: what it
+		// removes the subscription adds again once live, after the commit. Wait
+		// for it here.
 		var waitDeadline time.Time
 		for c.status != statusClosed && c.mustWaitPendingLeaveLocked(channel, &waitDeadline) {
 			c.mu.Unlock()
@@ -5138,7 +5261,7 @@ func (c *Client) commitSubscription(channel string, ctx ChannelContext, kind res
 			// The normal path adds node-level presence before the commit; the
 			// gen-matched unsubscribe that took our reservation may have run its
 			// presence removal before that add landed, so remove it again here.
-			c.removeSubscribePresence(channel, ctx.flags)
+			c.removeSubscribePresence(channel, ctx.flags, ctx.info)
 		}
 		return nil, false
 	}
@@ -5159,7 +5282,7 @@ func (c *Client) commitSubscription(channel string, ctx ChannelContext, kind res
 			// Presence was added before the commit on the normal path, and close()
 			// snapshotted c.channels before this channel entered it — remove the
 			// entry here or it lingers until PresenceTTL.
-			c.removeSubscribePresence(channel, ctx.flags)
+			c.removeSubscribePresence(channel, ctx.flags, ctx.info)
 		}
 		if allowed {
 			c.endSubscribeAttempt(channel, nil, nil)
@@ -5217,7 +5340,11 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 	presenceAdded := false
 	defer func() {
 		if presenceAdded && (retCtx.disconnect != nil || retCtx.err != nil) {
-			c.removeSubscribePresence(req.Channel, flagEmitPresence)
+			flags := uint16(flagEmitPresence)
+			if reply.Options.EmitJoinLeave {
+				flags |= flagEmitJoinLeave
+			}
+			c.removeSubscribePresence(req.Channel, flags, reply.Options.ChannelInfo)
 		}
 	}()
 
@@ -5230,6 +5357,11 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 	}
 	res.Expires = expires
 	res.Ttl = ttl
+
+	if err := checkMetaTTLInitial("HistoryMetaTTLInitial", reply.Options.HistoryMetaTTLInitial, c.node.config); err != nil {
+		c.node.logger.log(newErrorLogEntry(err, "invalid subscribe options", map[string]any{"channel": req.Channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
+		return errorDisconnectContext(ErrorInternal, nil)
+	}
 
 	if reply.Options.Data != nil {
 		res.Data = reply.Options.Data
@@ -5244,6 +5376,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 	info := &ClientInfo{
 		ClientID: c.uid,
 		UserID:   c.UserID(),
+		ConnInfo: c.connInfo(),
 		ChanInfo: reply.Options.ChannelInfo,
 	}
 
@@ -5273,7 +5406,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 		}
 	}
 	c.mu.Unlock()
-	sub := subInfo{client: c, deltaType: deltaTypeNone, useID: useID, subGen: subGen}
+	sub := subInfo{client: c, deltaType: deltaTypeNone, useID: useID, subGen: subGen, pushJoinLeave: reply.Options.PushJoinLeave}
 	if req.Tf != nil {
 		if !reply.Options.AllowTagsFilter {
 			c.node.logger.log(newLogEntry(LogLevelInfo, "tags filter not allowed", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid}))
@@ -5333,6 +5466,9 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 		c.mu.Unlock()
 	}
 	chanID, err := c.node.addSubscription(channel, sub)
+	if err == nil {
+		c.node.observeHistoryMetaTTL(channel, reply.Options.HistoryMetaTTL)
+	}
 	if err != nil {
 		c.node.logger.log(newErrorLogEntry(err, "error adding subscription", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 		c.pubSubSync.CancelBuffering(pubSubBuf)
@@ -5359,8 +5495,11 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 		c.mu.Unlock()
 	}
 
+	// Before the reply, so that the client finds itself in presence once
+	// subscribed. With join/leave the add publishes the join: it reaches this
+	// client after its reply, through the subscribe buffer (see writeJoin).
 	if reply.Options.EmitPresence {
-		err = c.node.addPresence(channel, c.uid, info)
+		err = c.node.addPresence(channel, info, AddPresenceOptions{EmitJoin: reply.Options.EmitJoinLeave})
 		// Marked even on error: the add may have landed server-side before
 		// reporting failure, and removal is idempotent.
 		presenceAdded = true
@@ -5420,7 +5559,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 				var latestPub *Publication
 				var recoveredPub *Publication
 				var currentSP StreamPosition
-				latestPub, recoveredPub, currentSP, err = c.node.recoverCache(channel, reply.Options.HistoryMetaTTL, reply.Options.RecoveryMaxPublicationLimit, sub.tagsFilter, sub.serverTagsFilter)
+				latestPub, recoveredPub, currentSP, err = c.node.recoverCache(channel, reply.Options.HistoryMetaTTL, reply.Options.HistoryMetaTTLInitial, reply.Options.RecoveryMaxPublicationLimit, sub.tagsFilter, sub.serverTagsFilter)
 				if err != nil {
 					c.node.logger.log(newErrorLogEntry(err, "error on cache recover", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 					return handleErr(err)
@@ -5438,7 +5577,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 					}
 					if cacheReply.Populated && !recovered {
 						// One more chance to recover in case we know cache was populated.
-						latestPub, recoveredPub, currentSP, err = c.node.recoverCache(channel, reply.Options.HistoryMetaTTL, reply.Options.RecoveryMaxPublicationLimit, sub.tagsFilter, sub.serverTagsFilter)
+						latestPub, recoveredPub, currentSP, err = c.node.recoverCache(channel, reply.Options.HistoryMetaTTL, reply.Options.HistoryMetaTTLInitial, reply.Options.RecoveryMaxPublicationLimit, sub.tagsFilter, sub.serverTagsFilter)
 						if err != nil {
 							c.node.logger.log(newErrorLogEntry(err, "error on populated cache recover", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 							return handleErr(err)
@@ -5464,7 +5603,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 					}
 				}
 			} else {
-				historyResult, err := c.node.recoverHistory(channel, StreamPosition{Offset: cmdOffset, Epoch: cmdEpoch}, reply.Options.HistoryMetaTTL, reply.Options.RecoveryMaxPublicationLimit)
+				historyResult, err := c.node.recoverHistory(channel, StreamPosition{Offset: cmdOffset, Epoch: cmdEpoch}, reply.Options.HistoryMetaTTL, reply.Options.HistoryMetaTTLInitial, reply.Options.RecoveryMaxPublicationLimit)
 				if err != nil {
 					if errors.Is(err, ErrorUnrecoverablePosition) {
 						if req.Flag&subscriptionFlagRejectUnrecovered != 0 {
@@ -5508,7 +5647,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 				}
 			}
 		} else {
-			streamTop, err := c.node.streamTop(channel, reply.Options.HistoryMetaTTL)
+			streamTop, err := c.node.streamTop(channel, reply.Options.HistoryMetaTTL, reply.Options.HistoryMetaTTLInitial)
 			if err != nil {
 				c.node.logger.log(newErrorLogEntry(err, "error getting stream state for channel", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 				return handleErr(err)
@@ -5566,6 +5705,9 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 		// Some entries could be filtered, but it's normal so we put max seen offset as the latest.
 		latestOffset = maxSeenOffset
 		res.Offset = latestOffset
+	}
+	if reply.Options.EnablePositioning || reply.Options.EnableRecovery {
+		c.node.observeSubscribedPosition(channel, StreamPosition{Offset: latestOffset, Epoch: latestEpoch})
 	}
 
 	var channelFlags uint16
@@ -5668,6 +5810,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 			Epoch:  latestEpoch,
 		},
 		metaTTLSeconds:           int64(reply.Options.HistoryMetaTTL.Seconds()),
+		metaTTLInitialSeconds:    metaTTLInitialSeconds(reply.Options.HistoryMetaTTLInitial),
 		Source:                   reply.Options.Source,
 		mapClientPresenceChannel: reply.Options.MapClientPresenceChannel,
 		mapUserPresenceChannel:   reply.Options.MapUserPresenceChannel,
@@ -5678,7 +5821,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 	}
 	if reply.Options.EmitJoinLeave || reply.Options.MapClientPresenceChannel != "" {
 		// Join and map presence are done after the commit.
-		channelContext.joinGate = &joinGate{}
+		channelContext.joinGate = &joinGate{added: true} // Presence was added before the commit.
 	}
 
 	if !serverSide {
@@ -5708,7 +5851,7 @@ func (c *Client) subscribeCmd(req *protocol.SubscribeRequest, reply SubscribeRep
 		// The reply is written, so the publications queued since the sync point
 		// can follow it. In case of server side subscription the caller does this.
 		if c.pubSubSync.StopBuffering(pubSubBuf, c.writePendingPublication) {
-			go c.handleInsufficientState(channel, false)
+			go c.handleInsufficientState(channel, subGen, false)
 		}
 	}
 
@@ -5837,9 +5980,23 @@ func (c *Client) getSubscribeCommandReply(res *protocol.SubscribeResult) (*proto
 	return protocol.ReplyPool.AcquireSubscribeReply(res), nil
 }
 
-func (c *Client) handleInsufficientState(ch string, serverSide bool) {
+// handleInsufficientState tells the client its state in channel ch can't be
+// continued. subGen is the generation of the subscription whose state was found
+// insufficient: the async unsubscribe is restricted to it, so a fresh
+// subscription that replaced it in the meantime is left alone.
+func (c *Client) handleInsufficientState(ch string, subGen uint64, serverSide bool) {
+	if c.node.config.GetInsufficientStateMaxDelay == nil {
+		c.tellInsufficientState(ch, subGen, serverSide)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.insufficientStateLocked(ch, subGen, serverSide)
+}
+
+func (c *Client) tellInsufficientState(ch string, subGen uint64, serverSide bool) {
 	if c.isAsyncUnsubscribe(serverSide) {
-		c.handleAsyncUnsubscribe(ch, 0, unsubscribeInsufficientState)
+		c.handleAsyncUnsubscribe(ch, subGen, unsubscribeInsufficientState)
 	} else {
 		c.handleInsufficientStateDisconnect()
 	}
@@ -5878,7 +6035,7 @@ func (c *Client) writePublicationUpdatePosition(
 	if c.node.logEnabled(LogLevelTrace) {
 		c.traceOutPush(&protocol.Push{Channel: ch, Pub: pub})
 	}
-	return c.writeEncodedPushData(data, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
+	return c.writeEncodedPublicationData(data, ch, pub.Key, prep.pubTime, batchConfig)
 }
 
 // publicationDataUpdatePositionLocked checks a publication against the
@@ -5894,6 +6051,9 @@ func (c *Client) publicationDataUpdatePositionLocked(
 ) ([]byte, bool) {
 	channelContext, ok := c.channels[ch]
 	if !ok || !channelHasFlag(channelContext.flags, flagSubscribed) {
+		return nil, false
+	}
+	if c.heldByInsufficientStateLocked(ch, channelContext, pub, sp, maxLagExceeded) {
 		return nil, false
 	}
 	deltaAllowed := channelHasFlag(channelContext.flags, flagDeltaAllowed)
@@ -5929,15 +6089,12 @@ func (c *Client) publicationDataUpdatePositionLocked(
 	pubEpoch := sp.Epoch
 	if maxLagExceeded {
 		// PUB/SUB lag is too big.
-		// We can introduce an option to mark connection with insufficient state flag instead
-		// of disconnecting it immediately. In that case connection will eventually reconnect
-		// due to periodic sync. While connection channel is in the insufficient state we must
-		// skip publications coming to it. This mode may be useful to spread the resubscribe load.
 		if c.node.logger.enabled(LogLevelDebug) {
 			c.node.logger.log(newLogEntry(LogLevelDebug, "client insufficient state (lag)", map[string]any{"channel": ch, "user": c.user, "client": c.uid}))
 		}
 		// Tell client about insufficient state, can reconnect/resubscribe to recover the state.
-		go func() { c.handleInsufficientState(ch, serverSide) }()
+		subGen := channelContext.subGen
+		c.insufficientStateLocked(ch, subGen, serverSide)
 		return nil, false
 	}
 	if pubEpoch != channelContext.streamPosition.Epoch {
@@ -5955,21 +6112,19 @@ func (c *Client) publicationDataUpdatePositionLocked(
 			if c.node.logger.enabled(LogLevelDebug) {
 				c.node.logger.log(newLogEntry(LogLevelDebug, "client insufficient state (epoch)", map[string]any{"channel": ch, "user": c.user, "client": c.uid, "epoch": pubEpoch, "expectedEpoch": channelContext.streamPosition.Epoch}))
 			}
-			go func() { c.handleInsufficientState(ch, serverSide) }()
+			subGen := channelContext.subGen
+			c.insufficientStateLocked(ch, subGen, serverSide)
 			return nil, false
 		}
 	}
 	if pubOffset > nextExpectedOffset {
 		// Missed message detected.
-		// We can introduce an option to mark connection with insufficient state flag instead
-		// of disconnecting it immediately. In that case connection will eventually reconnect
-		// due to periodic sync. While connection channel is in the insufficient state we must
-		// skip publications coming to it. This mode may be useful to spread the resubscribe load.
 		if c.node.logger.enabled(LogLevelDebug) {
 			c.node.logger.log(newLogEntry(LogLevelDebug, "client insufficient state (offset)", map[string]any{"channel": ch, "user": c.user, "client": c.uid, "offset": pubOffset, "expectedOffset": nextExpectedOffset}))
 		}
 		// Tell client about insufficient state, can reconnect/resubscribe to recover the state.
-		go func() { c.handleInsufficientState(ch, serverSide) }()
+		subGen := channelContext.subGen
+		c.insufficientStateLocked(ch, subGen, serverSide)
 		return nil, false
 	} else if pubOffset < nextExpectedOffset {
 		// Epoch is correct, but due to the lag in PUB/SUB processing we received non-actual update
@@ -6054,7 +6209,7 @@ func (c *Client) writeOffsetlessPublication(ch string, pub *protocol.Publication
 	c.mu.RLock()
 	channelContext, ok := c.channels[ch]
 	c.mu.RUnlock()
-	if !ok || !channelHasFlag(channelContext.flags, flagSubscribed) {
+	if !ok || !channelHasFlag(channelContext.flags, flagSubscribed) || channelHasFlag(channelContext.flags, flagInsufficientState) {
 		return nil
 	}
 
@@ -6066,7 +6221,7 @@ func (c *Client) writeOffsetlessPublication(ch string, pub *protocol.Publication
 			if c.node.logEnabled(LogLevelTrace) {
 				c.traceOutPush(&protocol.Push{Channel: ch, Pub: pub})
 			}
-			return c.writeEncodedPushData(prep.localDeltaData, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
+			return c.writeEncodedPublicationData(prep.localDeltaData, ch, pub.Key, prep.pubTime, batchConfig)
 		}
 		// Set flagDeltaAllowed so subsequent pubs use delta.
 		c.mu.Lock()
@@ -6080,7 +6235,7 @@ func (c *Client) writeOffsetlessPublication(ch string, pub *protocol.Publication
 	if c.node.logEnabled(LogLevelTrace) {
 		c.traceOutPush(&protocol.Push{Channel: ch, Pub: pub})
 	}
-	return c.writeEncodedPushData(prep.fullData, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
+	return c.writeEncodedPublicationData(prep.fullData, ch, pub.Key, prep.pubTime, batchConfig)
 }
 
 // pendingPublication is a publication queued between the sync point of a
@@ -6095,6 +6250,18 @@ type pendingPublication struct {
 	// nowUnix is the broadcast time: written later, the position counts as
 	// checked a bit earlier than it was, which only brings the next check closer.
 	nowUnix int64
+	// joinLeave is the frame type of a queued join or leave (its encoded push
+	// in prep.fullData): the client's own join (syncOwnJoin), or a join or
+	// leave of a committed subscription which still buffers
+	// (syncCommittedJoinLeave). Zero for a publication.
+	joinLeave protocol.FrameType
+	// ownJoin marks the client's own join (syncOwnJoin), which an own leave of
+	// an earlier subscription drops (dropStaleOwnJoins).
+	ownJoin bool
+	// subGen is the subscription a join or leave queued by
+	// syncCommittedJoinLeave was checked for: written only to it. Zero for the
+	// client's own join, queued before its subscription is committed.
+	subGen uint64
 }
 
 // writePendingPublication checks and writes a queued publication under c.mu. The
@@ -6104,10 +6271,14 @@ type pendingPublication struct {
 // after the unsubscribe or, as a duplicate, after the result of a resubscribe.
 // Broadcasts get the same order from the hub shard lock.
 func (c *Client) writePendingPublication(q pendingPublication) {
+	if q.joinLeave != 0 {
+		c.writePendingJoinLeave(q)
+		return
+	}
 	c.mu.Lock()
 	data, ok := c.publicationDataUpdatePositionLocked(q.channel, q.pub, q.prep, q.sp, q.maxLagExceeded, q.nowUnix)
 	if ok {
-		_ = c.writeEncodedPushData(data, q.channel, q.pub.Key, protocol.FrameTypePushPublication, q.batchConfig)
+		_ = c.writeEncodedPublicationData(data, q.channel, q.pub.Key, q.prep.pubTime, q.batchConfig)
 	}
 	c.mu.Unlock()
 	if ok && c.node.logEnabled(LogLevelTrace) {
@@ -6115,11 +6286,99 @@ func (c *Client) writePendingPublication(q pendingPublication) {
 	}
 }
 
+// pendingPublicationKey returns the map key a queued publication is the latest
+// value of, for StartQueueingLatest. Joins and leaves have none.
+func pendingPublicationKey(q pendingPublication) (string, bool) {
+	if q.joinLeave != 0 || q.pub == nil {
+		return "", false
+	}
+	return q.pub.Key, q.pub.Key != ""
+}
+
+// pendingPublicationFiltered reports whether the subscriber's tags filter drops a
+// publication, which a subscription without positioning then has no use for.
+func pendingPublicationFiltered(q pendingPublication) bool {
+	return q.prep.wasFiltered && !q.prep.deltaSub
+}
+
+// writePendingJoinLeave writes a queued join or leave (syncOwnJoin,
+// syncCommittedJoinLeave) under c.mu, as writePendingPublication: before an
+// unsubscribe of the subscription or not at all, and one checked for a
+// subscription only to that subscription, not to a later one of the channel
+// whose buffer it got into.
+func (c *Client) writePendingJoinLeave(q pendingPublication) {
+	c.mu.Lock()
+	channelContext, ok := c.channels[q.channel]
+	if ok && channelHasFlag(channelContext.flags, flagSubscribed) && channelHasFlag(channelContext.flags, flagPushJoinLeave) &&
+		(q.subGen == 0 || q.subGen == channelContext.subGen) {
+		_ = c.writeEncodedPushData(q.prep.fullData, q.channel, "", q.joinLeave, q.batchConfig)
+	}
+	c.mu.Unlock()
+}
+
+// syncOwnJoin queues the client's own join for a channel it is subscribing
+// to, so that it comes after the subscribe result (see PubSubSync.SyncItem):
+// the presence add publishes it before the reply, when the subscription is not
+// committed yet. Joins and leaves of other clients which come then are dropped,
+// as before the subscription. Reports whether the join was taken.
+func (c *Client) syncOwnJoin(ch string, join *protocol.Join, data []byte, batchConfig ChannelBatchConfig) bool {
+	if !c.pubSubSync.Buffering() || join.Info == nil || join.Info.Client != c.uid {
+		return false
+	}
+	return c.pubSubSync.SyncItem(ch, len(data), pendingPublication{
+		channel: ch, prep: preparedData{fullData: data}, batchConfig: batchConfig, joinLeave: protocol.FrameTypePushJoin, ownJoin: true,
+	}, c.node.config.ClientQueueMaxSize)
+}
+
+// dropStaleOwnJoins drops the client's own joins queued by syncOwnJoin when
+// its own leave comes while it subscribes to the channel again: the leave is
+// of an earlier subscription (the new one is not done subscribing, so it
+// cannot be unsubscribed yet), and so are joins queued before it, as a
+// channel's join and leave messages come in the order they were published,
+// and the new subscription's join is published after the earlier one's leave
+// (a resubscribe waits for the pending leave; if that wait times out the old
+// entry is usually still there and the add publishes no join). Without it a join of the earlier subscription, delayed
+// in PUB/SUB, would come after the new subscription's result, then its own
+// join: two joins without a leave between (the leave is dropped, the
+// subscription not being committed). A join StopBuffering already writes is
+// not dropped.
+func (c *Client) dropStaleOwnJoins(ch string, leave *protocol.Leave) {
+	if !c.pubSubSync.Buffering() || leave.Info == nil || leave.Info.Client != c.uid {
+		return
+	}
+	c.pubSubSync.DropItems(ch, func(q pendingPublication) bool {
+		return q.ownJoin
+	}, func(q pendingPublication) int {
+		return len(q.prep.fullData)
+	}, c.node.config.ClientQueueMaxSize)
+}
+
+// syncCommittedJoinLeave queues a join or leave of a committed subscription
+// which still buffers, to be written by StopBuffering in order with the
+// publications queued there (see PubSubSync.SyncItem). A map subscription is
+// committed before its reply is written: written at once, a join or leave
+// coming then would go before the subscription's result. Reports whether it
+// was queued; when the channel does not buffer the caller writes it. subGen
+// is the subscription the caller checked: the item is written only to it.
+// Like any queued item it is delivered at most once: one over
+// ClientQueueMaxSize is dropped.
+func (c *Client) syncCommittedJoinLeave(ch string, subGen uint64, data []byte, batchConfig ChannelBatchConfig, frameType protocol.FrameType) bool {
+	if !c.pubSubSync.Buffering() {
+		return false
+	}
+	return c.pubSubSync.SyncItem(ch, len(data), pendingPublication{
+		channel: ch, prep: preparedData{fullData: data}, batchConfig: batchConfig, joinLeave: frameType, subGen: subGen,
+	}, c.node.config.ClientQueueMaxSize)
+}
+
 func (c *Client) writeJoin(ch string, join *protocol.Join, data []byte, batchConfig ChannelBatchConfig) error {
 	if c.node.logEnabled(LogLevelTrace) {
 		c.traceOutPush(&protocol.Push{Channel: ch, Join: join})
 	}
 	if hasFlag(c.transport.DisabledPushFlags(), PushFlagJoin) {
+		return nil
+	}
+	if c.syncOwnJoin(ch, join, data, batchConfig) {
 		return nil
 	}
 	c.mu.RLock()
@@ -6132,7 +6391,11 @@ func (c *Client) writeJoin(ch string, join *protocol.Join, data []byte, batchCon
 		c.mu.RUnlock()
 		return nil
 	}
+	subGen := channelContext.subGen
 	c.mu.RUnlock()
+	if c.syncCommittedJoinLeave(ch, subGen, data, batchConfig, protocol.FrameTypePushJoin) {
+		return nil
+	}
 	return c.writeEncodedPushData(data, ch, "", protocol.FrameTypePushJoin, batchConfig)
 }
 
@@ -6140,6 +6403,7 @@ func (c *Client) writeLeave(ch string, leave *protocol.Leave, data []byte, batch
 	if c.node.logEnabled(LogLevelTrace) {
 		c.traceOutPush(&protocol.Push{Channel: ch, Leave: leave})
 	}
+	c.dropStaleOwnJoins(ch, leave)
 	if hasFlag(c.transport.DisabledPushFlags(), PushFlagLeave) {
 		return nil
 	}
@@ -6153,7 +6417,11 @@ func (c *Client) writeLeave(ch string, leave *protocol.Leave, data []byte, batch
 		c.mu.RUnlock()
 		return nil
 	}
+	subGen := channelContext.subGen
 	c.mu.RUnlock()
+	if c.syncCommittedJoinLeave(ch, subGen, data, batchConfig, protocol.FrameTypePushLeave) {
+		return nil
+	}
 	return c.writeEncodedPushData(data, ch, "", protocol.FrameTypePushLeave, batchConfig)
 }
 
@@ -6325,7 +6593,9 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 			// that fresh entry would leak its subscribingCh waiters.
 			c.mu.Lock()
 			removedState := false
+			var removedJoin *mapLoadJoin
 			if state, exists := c.mapSubscribing[channel]; exists && state == keyedState {
+				removedJoin = state.join
 				if state.subscribingCh != nil {
 					close(state.subscribingCh)
 				}
@@ -6336,6 +6606,7 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 			current, committed := c.channels[channel]
 			c.mu.Unlock()
 			if removedState {
+				c.leaveStreamlessMap(channel, removedJoin)
 				c.endSubscribeAttempt(channel, &unsubscribe, disconnect)
 			}
 			c.node.logger.log(newLogEntry(LogLevelInfo, "timeout waiting for keyed subscribe to finish", map[string]any{"channel": channel, "user": c.UserID(), "client": c.uid}))
@@ -6402,6 +6673,7 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 	// Clean up map subscribing state. Identity-match against the snapshot so we
 	// don't close a fresh entry installed by a concurrent resubscribe.
 	removedMapLoad := false
+	var removedJoin *mapLoadJoin
 	if hasKeyedState {
 		if state, exists := c.mapSubscribing[channel]; exists && state == keyedState {
 			if state.subscribingCh != nil {
@@ -6411,6 +6683,8 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 			removedNow = true
 			endedAttempt = true
 			removedMapLoad = true
+			removedSubGen = state.subGen
+			removedJoin = state.join
 		}
 	}
 	// The push goes only to a client which knows about the subscription: it got
@@ -6423,8 +6697,9 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 		c.perChannelWriter.delWriter(channel, false)
 	}
 	// Remove presence, run map cleanup and publish leave below, unless the
-	// subscribe still has to add presence and publish join: it does this after
-	// them then, see joinGate.
+	// subscribe still has to add presence and publish join (it does this after
+	// them then, see joinGate) or the presence tick may still add presence (it
+	// does this after its adds, see handOverLeaveToTickLocked).
 	leaveNow := false
 	if removedNow {
 		// For the UnsubscribeHandler call below, or for endSubscribeAttempt. A
@@ -6440,9 +6715,12 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 		if channelHasFlag(chCtx.flags, flagSubscribed) {
 			leaveNow = chCtx.joinGate.leave()
 			if !leaveNow || hasPresenceOrLeave(chCtx.flags) {
-				// Done here or by the subscribe, a new subscribe to the channel
-				// must not go live before them.
+				// Done here, by the subscribe or by the presence tick, a new
+				// subscribe to the channel must not go live before them.
 				c.addPendingLeaveLocked(channel)
+			}
+			if leaveNow && c.handOverLeaveToTickLocked(channel, chCtx) {
+				leaveNow = false
 			}
 		}
 		if push {
@@ -6463,6 +6741,9 @@ func (c *Client) unsubscribeWaiting(channel string, unsubscribe Unsubscribe, dis
 	if !removedNow {
 		c.waitOtherUnsubscribe(channel, unsubscribe, disconnect, maxWaitTimeout)
 		return nil
+	}
+	if removedJoin != nil {
+		c.pubSubSync.CancelBuffering(removedJoin.buf)
 	}
 	if endedAttempt {
 		c.endSubscribeAttempt(channel, &unsubscribe, disconnect)

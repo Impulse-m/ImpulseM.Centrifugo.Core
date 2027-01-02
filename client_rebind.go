@@ -130,14 +130,6 @@ func (c *Client) Rebind(opts RebindOptions) error {
 	return nil
 }
 
-// connInfo returns the connection info under the read lock, because Rebind and
-// refresh may replace it on a live client. Lock must not be held outside.
-func (c *Client) connInfo() []byte {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.info
-}
-
 // storeRefreshIdentity replaces the token identity after a client-side refresh to
 // a token without expiration, which updates neither the expiration nor the info:
 // a connection which had an expiration still expires at it, as upstream. A
@@ -171,13 +163,19 @@ func (c *Client) storeUser(user string) {
 // reads the user lock-free, so it removes either the old or the new user. The
 // recheck after the add covers the case where it ran before the add: if the
 // channel is no longer subscribed, the entry just added is removed again.
+//
+// The move itself publishes neither a leave nor a join. An unsubscribe which ran
+// between the removal and the add found no entry, so it published no leave: the
+// removal of the entry just added publishes it then.
 func (c *Client) rewritePresence(p rebindPresence, oldUser string) {
 	newUser := c.UserID()
 	if f := testHookRebindBeforePresence.Load(); f != nil {
 		(*f)(p.channel)
 	}
-	c.removeChannelPresence(p, oldUser)
-	if _, err := c.updateChannelPresence(p.channel, p.ctx); err != nil {
+	c.removeChannelPresence(p, oldUser, false)
+	silent := p.ctx
+	silent.flags &^= flagEmitJoinLeave
+	if err := c.updateChannelPresence(p.channel, silent); err != nil {
 		c.node.logger.log(newErrorLogEntry(err, "error updating presence for channel on rebind", map[string]any{
 			"channel": p.channel, "user": c.UserID(), "client": c.uid, "error": err.Error()}))
 	}
@@ -185,15 +183,18 @@ func (c *Client) rewritePresence(p rebindPresence, oldUser string) {
 		return
 	}
 	// Unsubscribed while the presence moved: undo what was just added.
-	c.removeChannelPresence(p, newUser)
+	c.removeChannelPresence(p, newUser, true)
 }
 
 // removeChannelPresence removes the node presence of the connection on the
-// channel for user, and its map client presence. Map user presence is not
-// removed: like unsubscribe, it expires by TTL.
-func (c *Client) removeChannelPresence(p rebindPresence, user string) {
+// channel for user, and its map client presence. With emitLeave a leave is
+// published if the entry was there, in channels with join and leave. Map user
+// presence is not removed: like unsubscribe, it expires by TTL.
+func (c *Client) removeChannelPresence(p rebindPresence, user string, emitLeave bool) {
 	if channelHasFlag(p.ctx.flags, flagEmitPresence) {
-		if err := c.node.removePresence(p.channel, c.uid, user); err != nil {
+		info := &ClientInfo{ClientID: c.uid, UserID: user, ConnInfo: c.connInfo(), ChanInfo: p.ctx.info}
+		opts := RemovePresenceOptions{EmitLeave: emitLeave && channelHasFlag(p.ctx.flags, flagEmitJoinLeave)}
+		if err := c.node.removePresence(p.channel, info, opts); err != nil {
 			c.node.logger.log(newErrorLogEntry(err, "error removing channel presence on rebind", map[string]any{"channel": p.channel, "client": c.uid, "error": err.Error()}))
 		}
 	}

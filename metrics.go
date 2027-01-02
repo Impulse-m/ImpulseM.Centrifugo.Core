@@ -156,6 +156,7 @@ type metrics struct {
 
 	broadcastDurationHistogram      *prometheus.HistogramVec
 	pubSubLagHistogram              *prometheus.HistogramVec
+	publicationWriteLagHistogram    *prometheus.HistogramVec
 	pingPongDurationHistogram       *prometheus.HistogramVec
 	brokerPublishSuppressedCount    *prometheus.CounterVec
 	mapBrokerPublishSuppressedCount *prometheus.CounterVec
@@ -163,6 +164,16 @@ type metrics struct {
 	mapBrokerCleanupLag             *prometheus.GaugeVec
 	mapBrokerCleanupRemoved         *prometheus.CounterVec
 	mapBrokerCleanupErrors          *prometheus.CounterVec
+
+	// Redis potential lost writes: streams and maps that started a new epoch
+	// because the server's data may have lost writes, and the server-level
+	// detections, whatever detects them (script cache, INFO, later a dataset ID).
+	redisPotentialLostWritesEpochResets *prometheus.CounterVec
+	redisPotentialLostWritesDetections  *prometheus.CounterVec
+
+	// Channel medium gap repairs by result, and the publications they repaired.
+	gapRepairCount        *prometheus.CounterVec
+	gapRepairPublications *prometheus.CounterVec
 
 	redisBrokerPubSubErrors           *prometheus.CounterVec
 	redisBrokerPubSubDroppedMessages  *prometheus.CounterVec
@@ -173,6 +184,10 @@ type metrics struct {
 	// subsystem: broker_* for RedisBroker, map_broker_* for RedisMapBroker.
 	brokerPubSub    redisPubSubMetrics
 	mapBrokerPubSub redisPubSubMetrics
+	// presencePubSub is for the PUB/SUB of RedisPresenceManager (join/leave).
+	presencePubSub redisPubSubMetrics
+	// presenceSweepLeaves counts leaves the presence expiry sweep published.
+	presenceSweepLeaves prometheus.Counter
 
 	// Shared poll metrics.
 	sharedPollCycleDurationHistogram     *prometheus.HistogramVec
@@ -206,6 +221,7 @@ type metrics struct {
 	mapBrokerPublishSuppressedCache sync.Map
 	mapBrokerRemoveSuppressedCache  sync.Map
 	pubSubLagCache                  sync.Map
+	publicationWriteLagCache        sync.Map
 	broadcastDurationCache          sync.Map
 	sharedPollHandlerCache          sync.Map
 	sharedPollResultCache           sync.Map
@@ -856,6 +872,16 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 		Buckets:   []float64{0.001, 0.005, 0.010, 0.025, 0.050, 0.100, 0.200, 0.500, 1.000, 2.000, 5.000, 10.000},
 	}, config.EnableNativeHistograms), []string{"channel_namespace"})
 
+	if config.EnablePublicationWriteLagHistogram {
+		m.publicationWriteLagHistogram = prometheus.NewHistogramVec(nativeHistogramOpts(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: "transport",
+			Name:      "publication_write_lag_seconds",
+			Help:      "Time from publication time to the end of writing the publication to the client transport, in seconds.",
+			Buckets:   []float64{0.001, 0.005, 0.010, 0.025, 0.050, 0.100, 0.200, 0.500, 1.000, 2.000, 5.000, 10.000},
+		}, config.EnableNativeHistograms), m.buildMetricLabels([]string{"transport", "channel_namespace"}))
+	}
+
 	m.broadcastDurationHistogram = prometheus.NewHistogramVec(nativeHistogramOpts(prometheus.HistogramOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "node",
@@ -892,7 +918,7 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 		Namespace: metricsNamespace,
 		Subsystem: "map_broker",
 		Name:      "cleanup_lag_seconds",
-		Help:      "Lag between now and the oldest expired entry awaiting cleanup. 0 means caught up.",
+		Help:      "Lag between now and the oldest expired entry awaiting cleanup, among those this node checked in the last cleanup cycle: nodes share the checks, use the max over nodes. 0 means caught up or not checked.",
 	}, []string{"broker_name"})
 
 	m.mapBrokerCleanupRemoved = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -1003,6 +1029,34 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 		Help:      "Total number of tracked keys.",
 	})
 
+	m.gapRepairCount = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "node",
+		Name:      "gap_repair_count",
+		Help:      "Number of gaps in channel offsets the channel medium found in publications coming to the node, by repair result.",
+	}, []string{"result", "channel_namespace"})
+
+	m.gapRepairPublications = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "node",
+		Name:      "gap_repair_publications",
+		Help:      "Number of publications the channel medium broadcast from history to fill gaps.",
+	}, []string{"channel_namespace"})
+
+	m.redisPotentialLostWritesEpochResets = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "broker",
+		Name:      "redis_potential_lost_writes_epoch_resets",
+		Help:      "Number of streams and maps in Redis that started a new epoch because the server's data may have lost writes (a failover, a restart, a stale copy). Subscribers resync them.",
+	}, []string{"broker_name", "kind", "detection"})
+
+	m.redisPotentialLostWritesDetections = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "broker",
+		Name:      "redis_potential_lost_writes_detections",
+		Help:      "Number of times this node detected that a Redis server's data may have lost writes, by reason.",
+	}, []string{"broker_name", "reason"})
+
 	m.redisBrokerPubSubErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "broker",
@@ -1046,6 +1100,36 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 			Help:      "Number of messages buffered in Redis PUB/SUB.",
 		}, []string{"broker_name", "channel_type", "pub_sub_processor"}),
 	}
+
+	// RedisPresenceManager receives join/leave over its own PUB/SUB, reported
+	// under the presence_manager subsystem.
+	m.presencePubSub = redisPubSubMetrics{
+		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: "presence_manager",
+			Name:      "redis_pub_sub_errors",
+			Help:      "Number of times there was an error in Redis PUB/SUB connection.",
+		}, []string{"broker_name", "error"}),
+		dropped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: "presence_manager",
+			Name:      "redis_pub_sub_dropped_messages",
+			Help:      "Number of dropped messages on application level in Redis PUB/SUB.",
+		}, []string{"broker_name", "channel_type"}),
+		buffered: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Subsystem: "presence_manager",
+			Name:      "redis_pub_sub_buffered_messages",
+			Help:      "Number of messages buffered in Redis PUB/SUB.",
+		}, []string{"broker_name", "channel_type", "pub_sub_processor"}),
+	}
+
+	m.presenceSweepLeaves = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "presence_manager",
+		Name:      "sweep_leaves_count",
+		Help:      "Number of leaves published for expired presence (clients whose presence was not removed, e.g. of a crashed node).",
+	})
 
 	// Register every collector before deriving anything from it: when a
 	// collector is already registered (a second Node in the same process),
@@ -1092,12 +1176,20 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 		registerCollector(registerer, &m.mapBrokerCleanupLag),
 		registerCollector(registerer, &m.mapBrokerCleanupRemoved),
 		registerCollector(registerer, &m.mapBrokerCleanupErrors),
+		registerCollector(registerer, &m.gapRepairCount),
+		registerCollector(registerer, &m.gapRepairPublications),
+		registerCollector(registerer, &m.redisPotentialLostWritesEpochResets),
+		registerCollector(registerer, &m.redisPotentialLostWritesDetections),
 		registerCollector(registerer, &m.redisBrokerPubSubErrors),
 		registerCollector(registerer, &m.redisBrokerPubSubDroppedMessages),
 		registerCollector(registerer, &m.redisBrokerPubSubBufferedMessages),
 		registerCollector(registerer, &m.mapBrokerPubSub.errors),
 		registerCollector(registerer, &m.mapBrokerPubSub.dropped),
 		registerCollector(registerer, &m.mapBrokerPubSub.buffered),
+		registerCollector(registerer, &m.presencePubSub.errors),
+		registerCollector(registerer, &m.presencePubSub.dropped),
+		registerCollector(registerer, &m.presencePubSub.buffered),
+		registerCollector(registerer, &m.presenceSweepLeaves),
 		registerCollector(registerer, &m.sharedPollCycleDurationHistogram),
 		registerCollector(registerer, &m.sharedPollCycleWorkDurationHistogram),
 		registerCollector(registerer, &m.sharedPollHandlerDurationHistogram),
@@ -1128,6 +1220,11 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 
 	m.positionChecksShared = newPositionCheckCounters(m.positionChecksCount, "true")
 	m.positionChecksDirect = newPositionCheckCounters(m.positionChecksCount, "false")
+	if config.EnablePublicationWriteLagHistogram {
+		if err := registerCollector(registerer, &m.publicationWriteLagHistogram); err != nil {
+			return nil, err
+		}
+	}
 
 	m.redisBrokerPubSubDroppedMessages.WithLabelValues("", "control").Add(0)
 	m.redisBrokerPubSubDroppedMessages.WithLabelValues("", "client").Add(0)
@@ -1139,6 +1236,7 @@ func newMetricsRegistry(config MetricsConfig) (*metrics, error) {
 	}
 
 	m.mapBrokerPubSub.dropped.WithLabelValues("", "client").Add(0)
+	m.presencePubSub.dropped.WithLabelValues("", "client").Add(0)
 
 	// Helper to build message labels for node-level broker message metrics
 	// These metrics don't support client labels as they track node-to-broker communication
@@ -1302,6 +1400,53 @@ func (m *metrics) observePubSubDeliveryLag(lagTimeMilli int64, ch string) {
 		m.pubSubLagCache.Store(channelNamespace, observer)
 	}
 	observer.(prometheus.Observer).Observe(float64(lagTimeMilli) / 1000)
+}
+
+type publicationWriteLagLabels struct {
+	Transport        string
+	ChannelNamespace string
+	ClientLabels     string
+}
+
+func (m *metrics) publicationWriteLagEnabled() bool {
+	return m.publicationWriteLagHistogram != nil
+}
+
+// observePublicationWriteLag observes lagMilli, the time from Publication.Time to
+// when the publication was written to the transport of client c. Clocks of nodes
+// may differ: negative lag is observed as zero.
+func (m *metrics) observePublicationWriteLag(transport string, ch string, lagMilli int64, c *Client) {
+	lagMilli = max(lagMilli, 0)
+	// Use the client label combination cached at connect time, like transport
+	// messages sent, so the hot path does not allocate.
+	var clientLabelValues []string
+	var clientLabelCacheKey string
+	if len(m.config.ClientLabels) > 0 {
+		if c != nil {
+			if combo := c.labelCombinationCached.Load(); combo != nil {
+				clientLabelValues = combo.labelValues
+				clientLabelCacheKey = combo.cacheKey
+			}
+		}
+		if clientLabelValues == nil {
+			clientLabelValues = make([]string, len(m.config.ClientLabels))
+			clientLabelCacheKey = buildClientLabelsCacheKey(clientLabelValues)
+		}
+	}
+	labels := publicationWriteLagLabels{
+		Transport:        transport,
+		ChannelNamespace: m.getChannelNamespaceLabel(ch),
+		ClientLabels:     clientLabelCacheKey,
+	}
+	observer, ok := m.publicationWriteLagCache.Load(labels)
+	if !ok {
+		labelValues := make([]string, 0, 2+len(clientLabelValues))
+		labelValues = append(labelValues, labels.Transport, labels.ChannelNamespace)
+		labelValues = append(labelValues, clientLabelValues...)
+		observer = m.publicationWriteLagHistogram.WithLabelValues(labelValues...)
+		m.publicationWriteLagCache.Store(labels, observer)
+	}
+	observer.(prometheus.Observer).Observe(float64(lagMilli) / 1000)
 }
 
 type broadcastDurationLabels struct {
@@ -1746,6 +1891,7 @@ func (m *metrics) decChannelMediums() {
 // positionCheckCounters holds pre-resolved position_checks_total counters for one value of the shared label.
 type positionCheckCounters struct {
 	valid   prometheus.Counter
+	behind  prometheus.Counter
 	invalid prometheus.Counter
 	failed  prometheus.Counter
 }
@@ -1753,17 +1899,30 @@ type positionCheckCounters struct {
 func newPositionCheckCounters(vec *prometheus.CounterVec, shared string) positionCheckCounters {
 	return positionCheckCounters{
 		valid:   vec.WithLabelValues("valid", shared),
+		behind:  vec.WithLabelValues("behind", shared),
 		invalid: vec.WithLabelValues("invalid", shared),
 		failed:  vec.WithLabelValues("error", shared),
 	}
 }
 
-// forResult returns the counter for a check result.
-func (c positionCheckCounters) forResult(validPosition bool) prometheus.Counter {
-	if validPosition {
-		return c.valid
+// count counts the result of a position check and returns it as it is. A position behind the stream top is counted
+// apart: it is compared again after a pause, and is a loss only then (see position_recheck.go). A check which compared
+// nothing is not counted.
+func (c positionCheckCounters) count(validPosition bool, err error) (bool, error) {
+	switch {
+	case err == nil && validPosition:
+		c.valid.Inc()
+	case err == nil || errors.Is(err, errStreamWentBack):
+		c.invalid.Inc()
+	case errors.Is(err, errPositionNotChecked):
+	default:
+		if _, ok := errors.AsType[errPositionBehind](err); ok {
+			c.behind.Inc()
+		} else {
+			c.failed.Inc()
+		}
 	}
-	return c.invalid
+	return validPosition, err
 }
 
 func (m *metrics) incTagsFilterDropped(ch string, count int) {
@@ -1935,4 +2094,34 @@ func getAcceptProtocolLabel(protoMajor int8) string {
 	default:
 		return "unknown"
 	}
+}
+
+// incGapRepair counts a gap repair. Gaps are rare, so no label cache.
+func (m *metrics) incGapRepair(ch string, result string, publications int) {
+	ns := m.getChannelNamespaceLabel(ch)
+	m.gapRepairCount.WithLabelValues(result, ns).Inc()
+	if publications > 0 {
+		m.gapRepairPublications.WithLabelValues(ns).Add(float64(publications))
+	}
+}
+
+// incPotentialLostWritesEpochReset counts a stream or a map (kind) that
+// started a new epoch because its server's data may have lost writes, as
+// detection found it.
+
+func (m *metrics) incPotentialLostWritesEpochReset(brokerName, kind, detection string) {
+	m.redisPotentialLostWritesEpochResets.WithLabelValues(brokerName, kind, detection).Inc()
+}
+
+// incPotentialLostWritesDetection counts a detection that a server's data
+// may have lost writes.
+func (m *metrics) incPotentialLostWritesDetection(brokerName, reason string) {
+	m.redisPotentialLostWritesDetections.WithLabelValues(brokerName, reason).Inc()
+}
+
+func (m *metrics) addPresenceSweepLeaves(n int64) {
+	if m == nil || m.presenceSweepLeaves == nil {
+		return
+	}
+	m.presenceSweepLeaves.Add(float64(n))
 }
