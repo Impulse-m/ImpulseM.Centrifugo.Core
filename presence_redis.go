@@ -118,7 +118,8 @@ type RedisPresenceManagerConfig struct {
 	LoadSHA1 bool
 
 	// ChannelState enables channel state events (occupied, vacated) for the channels
-	// Enabled reports. Nil keeps the presence manager as it is.
+	// Enabled reports. Nil keeps the presence manager as it is. These channels take
+	// no part in LeaveOnExpire and can't have OrderedPresence.
 	ChannelState *RedisChannelStateConfig
 
 	// Join/leave PUB/SUB options below mirror RedisBrokerConfig: the presence

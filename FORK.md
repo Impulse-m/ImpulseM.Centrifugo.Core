@@ -67,6 +67,12 @@ A node with no free partition probes for one after a delay that doubles from one
 partition whose lease expires, or that a rebalance frees, is taken up to LeaseTTL later than the renewals suggest, and
 a crashed worker's partitions move to the survivors within about 2 LeaseTTL of its last renewal in the worst case.
 
+Join and leave messages of a channel with channel state are published after the presence script, because the presence
+keys live on the shard of the state partition and the messages on the shard of the channel. A node which stops between
+the two calls loses that message. These channels take no part in RedisPresenceManagerConfig.LeaveOnExpire: a client whose
+node crashed disappears from presence after PresenceTTL without a leave, and the vacated event still comes. Ordered
+presence is refused for them.
+
 ## Single flight
 
 Config.UseSingleFlight shares a call between the callers that ask for the same key at the same time.
